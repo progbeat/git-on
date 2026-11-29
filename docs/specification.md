@@ -128,7 +128,9 @@ The native mount and write-policy contracts apply to local and remote runs.
   repeat OID verification and spill block checks. Commit private backing at
   the first successful content change, including a short write that changes
   a prefix. Until then, reads use the immutable source with verification.
-  After commit, all ranges use ordinary I/O and normal passthrough eligibility.
+  Once private backing is committed, the source integrity guarantee ends for
+  the entire file, including ranges retained from the source. All ranges use
+  ordinary I/O with normal passthrough eligibility.
 - The same rule governs all programs and languages. No Python, uv, Numba, cache,
   or environment-directory exception exists.
 - A disallowed filesystem operation returns an appropriate ordinary filesystem

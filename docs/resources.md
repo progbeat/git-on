@@ -106,12 +106,18 @@ original reference without loading its bytes. Unlink releases data after the
 last kernel lookup or open reference. Truncation followed by extension exposes
 zeros.
 
+Copy-up relies on Git-on's private spills, populated from OID-verified bytes
+and expected to remain intact in normal operation. Skipping the block check
+avoids reading those bytes just to hash them when backing can be cloned or
+transferred. Processes allowed to write the mounted file can already modify
+its contents directly. If a spill is damaged, copy-up can carry that damage
+into retained ranges. See the [copy-up contract](specification.md#filesystem-policy).
+
 The current copy-up path still verifies spilled block digests before
-committing writable backing. Removing this check is part of the required
-[copy-up behavior](specification.md#filesystem-policy). After the backing is
-committed, writes, truncation and reads already use ordinary file I/O. Linux
-can use kernel passthrough on later opens after cached handles are released
-and when it can preserve the file's attributes.
+committing writable backing. After the backing is committed, writes,
+truncation and reads already use ordinary file I/O. Linux can use kernel
+passthrough on later opens after cached handles are released and when it can
+preserve the file's attributes.
 
 There is at most one decoded backing per live source inode, with unchanged
 same-OID inodes sharing a single backing. No extra immutable full copy is retained
@@ -135,10 +141,10 @@ without that policy use independent verification.
 
 Trusted block hashes are formed from the same verified bytes. A reload of an
 immutable object from its disk cache checks complete intersecting 64 KiB blocks and returns
-bytes from those checked buffers. Length changes, reordering, substitution and
-same-UID disk tampering fail before changed bytes are served. Resident verified
-bytes are not hashed again on every read. Root access and interference with
-process memory are outside the threat model.
+bytes from those checked buffers. For these immutable reads, length changes,
+reordering, substitution and same-UID disk tampering fail before changed bytes
+are served. Resident verified bytes are not hashed again on every read. Root
+access and interference with process memory are outside the threat model.
 
 ## Verification requirements
 
