@@ -37,14 +37,8 @@ Choose the version according to [Semantic Versioning 2.0.0](https://semver.org/s
 The [specification](specification.md) and user guides define the public CLI
 contract for selecting a tree and running a command in a temporary view.
 
-The author selected 1.5.3 for this change. See the [release decision](interview.md).
-This patch restores read-only access to the source repository. The previous
-release inserted temporary refs that kept source objects alive during garbage
-collection. With read-only source access, a lazy read fails if the source has
-pruned its object. The CLI continues to select the same tree by object ID.
-
-For bootstrap, a base with no Cargo package introduces `0.1.0`
-and `<!-- Bump: initial -->`. Later PRs cannot reuse this exception.
+When the base has no Cargo package, use the initial version required by the
+[release validator](../scripts/release_policy.py) and `<!-- Bump: initial -->`.
 
 An incorrect version that has not been published or tagged may be corrected.
 In that case, put `<!-- Release-base: vVERSION -->` in the current release notes
@@ -96,18 +90,22 @@ post-publication verification. Repository settings remain owner-managed.
 
 ## Required repository settings
 
-Repository settings are managed separately. The existing master protection
-requires pull requests, up-to-date branches and Actions checks `rust`,
-`real-fuse`, `lazy-performance`, `release-policy`, and `package`. The real native
-package jobs remain behind that last check. No branch-protection or access
-setting is changed by this migration. The automatic release trigger additionally
-waits for the Mac CI job. Do not make the publishing workflow a PR-required check.
+Repository settings are managed separately. Master protection requires pull
+requests, up-to-date branches and Actions checks `rust`, `real-fuse`,
+`lazy-performance`, `release-policy`, and `package`. The `package` check includes
+the native package jobs. The automatic release trigger also waits for the Mac
+CI job. Do not make the publishing workflow a PR-required check.
 
 ## Installing a published binary
 
 ```sh
 curl -fsSL https://sh.progbeat.dev/git-on | sh
-curl -fsSL https://sh.progbeat.dev/git-on | GIT_ON_VERSION=1.3.0 GIT_ON_INSTALL_DIR=/absolute/path sh
+```
+
+To pin an installation, set `version` to the desired published version.
+
+```sh
+curl -fsSL https://sh.progbeat.dev/git-on | GIT_ON_VERSION="$version" GIT_ON_INSTALL_DIR=/absolute/path sh
 ```
 
 The thin dispatcher selects the latest release installer or the tag requested
@@ -115,7 +113,7 @@ with `GIT_ON_VERSION` (optional v prefix). Unset, empty or `latest` selects late
 It forwards all argv unchanged and leaves installation options, platform
 selection and PATH management to the stock installer. Destinations use the
 standard `GIT_ON_INSTALL_DIR` environment variable. There is no legacy archive
-fallback. The Cloudflare redirect and already published releases are unchanged.
+fallback.
 
 The dispatcher uses ordinary `curl ... | sh -s -- "$@"` semantics: pipeline status
 is the shell's, so an upstream HTTP failure can be masked, and some truncated

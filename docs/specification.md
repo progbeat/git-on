@@ -59,21 +59,20 @@ linked worktrees and byte-valued paths. Do not interpret a local revision as
 a fetch destination.
 
 The supported network profile is direct HTTPS with HTTP/2 or direct OpenSSH,
-both using Git protocol v2. Select `HEAD`, an exact ref, an unambiguous short branch
-or a full SHA-1 OID, then use the fixed OID throughout the invocation. The
-selected object must yield a tree. See [the remote guide](remote.md) for the
-supported configuration and authentication.
+both using Git protocol v2. Use it for all network fetches, including retries
+and backend fallbacks. Git-on invokes no system `git fetch`. Select `HEAD`, an
+exact ref, an unambiguous short branch or a full SHA-1 OID, then use the fixed
+OID throughout the invocation. The selected object must yield a tree. See
+[the remote guide](remote.md) for supported configuration and authentication.
 
-Git-on may read repositories and receive remote objects. It may write its
-private runtime files, invocation caches and visible materialization or
-writable backing. Outside this service space, its own operations must leave
+Git-on may read repositories and receive remote objects. Outside its private
+runtime space and the visible snapshot, its own operations must leave
 repository refs, indexes, objects, configuration, worktree files, other user
 files and configuration, persistent credential state, and remote state
 unchanged. This applies to helper processes and to setup, cancellation,
-failure, completion and stale-run cleanup. Git-on creates no permanent clones,
-launches no system `git fetch` and executes no reference-update or fsmonitor
-hooks for source selection. The command after `--` follows the snapshot's
-write policy independently.
+failure, completion and stale-run cleanup. Git-on creates no permanent clones
+and executes no reference-update or fsmonitor hooks for source selection.
+The command after `--` follows the snapshot's write policy independently.
 
 With `--verify`, use `git verify-commit` for a commit OID or `git verify-tag`
 for an annotated tag OID, with the effective Git configuration and the
@@ -86,13 +85,17 @@ child from starting. OpenSSH may run explicitly configured `Match exec`
 commands as it evaluates connection settings. Effects of those commands are
 outside Git-on's guarantee as well.
 
-Store decoded objects in memory. Only cache eviction writes raw payloads to
-private storage. Native Git may require private files for local index-revision
-resolution and remote signature verification. Use an existing writable tmpfs
-for that scratch state when available, otherwise use the private run under
-the system temporary directory. Delete it on exit and error. `--backend=copy`
-writes the visible selected tree and writable
-mounts may write private backing.
+## Internal storage and buffers
+
+Git-on and its helpers may write Git-on-owned internal data to disk only
+when spilling verified objects evicted from the LRU. Keep loaded tree
+metadata and other service data in RAM, including scratch data for native Git.
+The visible `--backend=copy` tree and private backing for user writes may use
+ordinary filesystem storage.
+
+Pass immutable data already in RAM by reference or by transferring ownership
+of its buffer. Where the benefit justifies the complexity, compute and cache
+needed results during processing, taking into account the libraries in use.
 
 ## Filesystem policy
 
@@ -120,9 +123,14 @@ The native mount and write-policy contracts apply to local and remote runs.
   directory renames keep demand-loaded source origins. Git objects, the index,
   and the working copy stay unchanged. Unsupported filesystem operations retain
   their existing error contracts.
-  Reads remain verified while a file is backed by its pinned Git object. Once
-  a write or truncation commits private writable backing, the whole file uses
-  ordinary I/O and normal passthrough eligibility, including inherited ranges.
+  Source bytes loaded for copy-up receive Git OID verification on first
+  preparation. Copy-up uses ordinary I/O for prepared source bytes and skips
+  repeat OID verification and spill block checks. Commit private backing at
+  the first successful content change, including a short write that changes
+  a prefix. Until then, reads use the immutable source with verification.
+  Once private backing is committed, the source integrity guarantee ends for
+  the entire file, including ranges retained from the source. All ranges use
+  ordinary I/O with normal passthrough eligibility.
 - The same rule governs all programs and languages. No Python, uv, Numba, cache,
   or environment-directory exception exists.
 - A disallowed filesystem operation returns an appropriate ordinary filesystem
@@ -130,22 +138,22 @@ The native mount and write-policy contracts apply to local and remote runs.
   The application may handle the error, continue, or exit normally.
 - The writable layer is fresh for each run. Git-on creates a private directory,
   normally in the system temporary location's `git-on` group or in a group
-  for the current user. Git-on publishes a new group with its ownership record
-  in place. If neither group is available, the run uses a private directory
+  for the current user. Git-on establishes ownership before publishing a group.
+  If neither group is available, the run uses a private directory
   directly under the system temporary location. The temporary filesystem's
   capacity and operating-system limits apply.
 - Completion unmounts the snapshot when mounted and deletes the private run.
   The last run removes its empty group when Git-on owns it.
   `--keep` and `-k` are removed before the separator; child argv remains literal.
   Host paths explicitly written by the command are outside this cleanup scope.
-- Handle recoverable resource errors through ordinary operation or runner
-  failures and orderly cleanup whenever possible. Manual stale-run recovery
+- Leave inherited file-size limits (`RLIMIT_FSIZE`) and `SIGXFSZ` handling
+  to the host. Handle recoverable resource errors through ordinary operation or
+  runner failures and orderly cleanup whenever possible. Manual stale-run recovery
   does not justify abrupt termination for an error that can be handled.
 - Abrupt process or machine termination and busy mounts may require stale-run
-  cleanup. Minimal temporary recovery metadata records mount identity and
-  identifies the owned SSH socket. Recovery refuses active directories, avoids
-  unrelated mounts, and leaves the source repository unchanged, including
-  references named in records written by earlier versions.
+  cleanup. Recovery verifies the mount identity and identifies any owned SSH
+  socket. It refuses active directories, avoids unrelated mounts, and leaves
+  the source repository and refs named in earlier recovery records unchanged.
 - The filesystem is not a host security sandbox. This contract does not promise
   isolation from external files, processes, networks, or inherited credentials.
 
@@ -181,12 +189,11 @@ Host filesystem operations, xattrs and locks follow the host's ordinary behavior
 this backend implements the explicit-all subset.
 The lazy startup and performance requirements below apply to both native mounts.
 
-Remote materialization obtains the selected revision in one shallow transfer
-when host per-file limits permit it. A mount fallback reuses the original
-selection and fetches the full snapshot in one additional shallow transfer.
-Compressed objects are decoded into their final paths;
-already prepared contents are reused for repeated OIDs. Finite per-file limits
-retain bounded transfers rather than creating a pack that exceeds that limit.
+Remote materialization obtains the selected revision in one shallow transfer.
+A mount fallback reuses the original selection and fetches the full snapshot
+in one additional shallow transfer. Decode incoming pack data in memory and
+materialize verified objects into their final paths. Reuse already prepared
+contents for repeated OIDs.
 
 ## FUSE operation coverage requirement
 

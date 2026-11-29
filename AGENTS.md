@@ -24,10 +24,11 @@ with it. Read the project documentation and interview before asking questions.
 If the documentation leaves a material ambiguity about the author's intent or
 requirements, ask the author a self-contained question before making the affected
 implementation decision.
-Record the complete question and answer in docs/interview.md in English without
-changing their meaning. Verify technical facts independently;
-do not invent author decisions or treat the current implementation as proof of
-intent. Recorded goals are not evidence that they are already implemented.
+Edits to `docs/interview.md` require the user's explicit permission for the
+specific change. Keep implementation, review, and release questions in the
+relevant pull request or issue discussion.
+Verify technical facts independently. Attribute author decisions to their
+recorded source and check whether the implementation meets them separately.
 
 ## Release changes to the binary
 
