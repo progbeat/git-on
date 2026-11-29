@@ -34,7 +34,10 @@ Mounted HTTPS reads decode responses outside the network dispatcher. A large
 victim stays readable in memory while its spill is written. Independent
 requests can complete during that write. Each response has a bounded input
 queue and pauses its own HTTP/2 stream when the queue fills. Foreground
-reads and read-ahead have separate limits on concurrent decoders.
+reads and read-ahead have separate limits on concurrent decoders. The current
+implementation copies incoming HTTP/2 chunks into that queue. The
+[buffer contract](specification.md#internal-storage-and-buffers) calls for
+sharing or transferring those buffers.
 
 ## Metadata and source decoding
 
@@ -60,15 +63,16 @@ cover enumerated directories and do not preload leaf contents or subtrees.
 
 Raw backing uses one file per spilled original object. The store shares one
 recent read descriptor. Git-on decodes incoming Git packs from HTTPS and OpenSSH
-streams, keeping active decoder state in memory. Temporary disk usage is
-bounded by the selected objects that spill and the work the command requires.
-Private Git scratch may be used for index revision resolution and native
-signature verification.
+streams, keeping active decoder state in memory. The current implementation
+still writes recovery and group ownership metadata to the temporary
+filesystem. Scratch for native index revision resolution and signature
+verification can fall back from tmpfs to the private run directory. These
+paths still need to meet the [storage contract](specification.md#internal-storage-and-buffers).
 
-Temporary files obey inherited file-size and descriptor limits. Git-on catches
-`SIGXFSZ` from its own writes so `EFBIG` follows normal cleanup. Executed commands
-retain the caller's signal disposition. Stale runs follow the documented
-recovery contract.
+The current implementation still catches `SIGXFSZ` from its own writes so
+`EFBIG` follows normal cleanup. Executed commands retain the caller's signal
+disposition. The [filesystem policy](specification.md#filesystem-policy)
+leaves inherited file-size limits and signal handling to the host.
 
 The copy backend writes verified local data into the private execution tree.
 For a network source it requests a shallow pack for the selected revision.
@@ -102,12 +106,12 @@ original reference without loading its bytes. Unlink releases data after the
 last kernel lookup or open reference. Truncation followed by extension exposes
 zeros.
 
-For a spilled blob, copy-up verifies the original block digests before
-committing the writable backing. A direct copy verifies the same bytes it
-writes. A linked or cloned backing is verified in place. Writes, truncation
-and reads on the committed writable backing use ordinary file I/O. Linux can
-use kernel passthrough on later opens after cached handles are released and
-when it can preserve the file's attributes.
+The current copy-up path still verifies spilled block digests before
+committing writable backing. Removing this check is part of the required
+[copy-up behavior](specification.md#filesystem-policy). After the backing is
+committed, writes, truncation and reads already use ordinary file I/O. Linux
+can use kernel passthrough on later opens after cached handles are released
+and when it can preserve the file's attributes.
 
 There is at most one decoded backing per live source inode, with unchanged
 same-OID inodes sharing a single backing. No extra immutable full copy is retained
@@ -139,7 +143,8 @@ process memory are outside the threat model.
 ## Verification requirements
 
 - Raw-store tests cover identity, length and block corruption, failed publication,
-  eviction, active readers, large-object streaming and inherited file-size limits.
+  eviction, active readers, large-object streaming and failed spill writes.
+- Share copy-up and immutable-source integrity cases across FUSE and NFS.
 - Remote, SSH and lifecycle tests check transport reuse, cancellation, cleanup
   and reduced descriptor limits.
 - Object and metadata reuse tests check exact results, source demands, bounded
@@ -150,7 +155,8 @@ process memory are outside the threat model.
 
 Performance acceptance includes startup, native children, transfers, decoding,
 verification, metadata work, temporary I/O and cleanup. Compare the same command
-and complete revision under declared source and OS-cache conditions. Report
-payload-cache use, metadata, active allocations, process memory, descriptors and
-temporary disk use separately. Functional test success alone does not establish
-performance acceptance.
+and complete revision under declared source and OS-cache conditions. Compare
+affected read, startup and first-write workloads before and after changing
+their implementation. Report payload-cache use, metadata, active allocations,
+process memory, descriptors and temporary disk use separately. Functional test
+success alone does not establish performance acceptance.

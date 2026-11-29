@@ -103,8 +103,8 @@ Git-on decodes and verifies objects directly from the stream. Cached objects
 share verified buffers. Blobs up to 64 KiB share a 16 MiB LRU with checked
 blocks from prior spills. A separate LRU holds the eight most recently used
 complete large blobs. An evicted blob can spill to invocation-local
-storage. Block digests and loaded tree metadata remain in memory. Later disk
-reads check the block digests before returning bytes.
+storage. Block digests and loaded tree metadata remain in memory. Reads from
+immutable spill backing check the block digests before returning bytes.
 
 The copy backend requests one shallow pack for the chosen revision and
 writes its visible tree before launch. Copy requires the complete verified
