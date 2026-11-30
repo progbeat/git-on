@@ -642,6 +642,7 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
     let held_lock = (|| -> Result<_> {
         let pending = dir.join(".git-on-lock-start");
         let file = lock(&pending, true)?;
+        recovery::validate_run_lock(&pending, &file).context("register recoverable run")?;
         fs::rename(pending, &marker)?;
         Ok(file)
     })()

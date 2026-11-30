@@ -1060,18 +1060,25 @@ impl Remote {
     pub(crate) fn stop_transport_for_cleanup(&self, check_alternate: bool) -> Result<bool> {
         self.stop_demand_channels()?;
         if let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) {
-            if stop_owned_connection(socket, owner)? {
-                return Ok(false);
-            }
-            if check_alternate {
+            let alternate = check_alternate.then(|| {
                 let alternate = if socket.ends_with(SHORT_SSH_CONTROL_SOCKET) {
                     SSH_CONTROL_SOCKET
                 } else {
                     SHORT_SSH_CONTROL_SOCKET
                 };
-                if stop_owned_connection(&socket.with_file_name(alternate), owner)? {
-                    return Ok(false);
-                }
+                socket.with_file_name(alternate)
+            });
+            let mut lookup_error = None;
+            if stop_owned_paths(
+                [Some(socket.as_path()), alternate.as_deref()],
+                owner,
+                &mut lookup_error,
+                |path| stop_matched_connection(path, owner),
+            )? {
+                return Ok(false);
+            }
+            if let Some(error) = lookup_error {
+                return Err(error.into());
             }
             return Ok(true);
         }
@@ -1240,20 +1247,19 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
         else {
             continue;
         };
-        for path in std::iter::once(socket).chain(alternate) {
-            match owned_socket(path, &identity) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    lookup_error.get_or_insert(error);
-                    continue;
-                }
-            }
-            // A matching record with malformed client provenance must retain
-            // the run so shutdown can be retried.
-            let owner = serde_json::from_value::<SocketOwner>(value)
-                .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
-            return stop_owned_connection(path, &owner).map(|_| ());
+        if stop_owned_paths(
+            [Some(socket), alternate],
+            &identity,
+            &mut lookup_error,
+            |path| {
+                // A matching record with malformed client provenance must retain
+                // the run so shutdown can be retried.
+                let owner = serde::Deserialize::deserialize(&value)
+                    .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
+                stop_matched_connection(path, &owner)
+            },
+        )? {
+            return Ok(());
         }
     }
     // Either name can identify the owned socket. Retain the run if a lookup
@@ -1350,12 +1356,40 @@ fn owned_socket(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
             && metadata.ino() == owner.inode
     }))
 }
+
+fn stop_owned_paths(
+    paths: [Option<&Path>; 2],
+    identity: &SocketOwner,
+    lookup_error: &mut Option<std::io::Error>,
+    mut stop: impl FnMut(&Path) -> Result<bool>,
+) -> Result<bool> {
+    for _ in 0..2 {
+        let mut lost_match = false;
+        for path in paths.into_iter().flatten() {
+            match owned_socket(path, identity) {
+                Ok(true) => {
+                    if stop(path)? {
+                        return Ok(true);
+                    }
+                    lost_match = true;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    lookup_error.get_or_insert(error);
+                }
+            }
+        }
+        // An endpoint that moved during shutdown can be at the already checked name.
+        if !lost_match || paths[1].is_none() {
+            return Ok(false);
+        }
+    }
+    bail!("owned SSH socket changed during shutdown; retain the run for --cleanup");
+}
+
 // Shutdown is confirmed by a mux acknowledgement or by removing a verified
 // disconnected socket. A socket that changes names still needs recovery.
-fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
-    if !owned_socket(socket, owner)? {
-        return Ok(false);
-    }
+fn stop_matched_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
     match remove_disconnected_socket(socket, owner)? {
         SocketState::Live => (),
         SocketState::Removed => return Ok(true),
