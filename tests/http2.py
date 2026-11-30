@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 
 
-from remote import ARGS, OPTIONS, Fixture
+from remote import ARGS, OPTIONS, Fixture, git_on_environment
 from support.http2_server import Multiplexer
 from support.git_invocations import git_invocations, record_git_invocations
 
@@ -183,6 +183,31 @@ class Http2Tests(unittest.TestCase):
         contents, _ = fixture.operation(process, "read deep/file")
         self.assertEqual(contents["data"], "expected\n")
         fixture.finish(process)
+
+    def test_git_on_honors_native_helper_path(self):
+        fixture = Fixture()
+        self.addCleanup(fixture.close)
+        helpers = fixture.root / "helpers"
+        helpers.mkdir()
+        helper = helpers / "git-credential-giton-fixture"
+        helper.write_text(
+            "#!/bin/sh\n"
+            f'[ "$GIT_EXEC_PATH" = {shlex.quote(str(helpers))} ] || exit 1\n'
+            "printf 'username=fixture\\npassword=exec-path\\n'\n"
+        )
+        helper.chmod(0o700)
+        token = base64.b64encode(b"fixture:exec-path").decode()
+        url = fixture.https(authorization="Basic " + token)
+        env = git_on_environment(OPTIONS.binary, fixture.env, fixture.root / "bin")
+        env.update(GIT_EXEC_PATH=str(helpers), GIT_TERMINAL_PROMPT="0")
+        git = ["git", "-c", "credential.helper=giton-fixture"]
+        result = subprocess.run(
+            [*git, "on", url, fixture.commit, "--backend=copy", "--write-policy=all",
+             "--", "cat", "deep/file"],
+            cwd=fixture.cwd, env=env, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"expected\n")
 
     def test_uses_effective_transport_settings(self):
         fixture = Fixture()

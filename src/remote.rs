@@ -421,7 +421,7 @@ impl Remote {
             "remote transport must be direct HTTPS or OpenSSH"
         );
         anyhow::ensure!(
-            git.demand_session_compatible()?,
+            git.demand_session_compatible(),
             "Git configuration requires a transport outside the Git protocol v2 profile"
         );
         let socket = ssh_transport.then(|| ssh_control_path(run));
