@@ -8,5 +8,5 @@
   Git scratch and SSH recovery when available, with the usual temporary
   directory as a fallback. Current cleanup still recognizes older runs.
 - Library callers can retry SSH startup in the same directory after a failed
-  connection, and resolve index revisions with a writable, searchable scratch
-  parent that does not permit listing.
+  connection or after clearing an ownership-record conflict. Index revisions
+  can use a writable, searchable scratch parent without listing permission.

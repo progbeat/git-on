@@ -67,14 +67,22 @@ class SshRegressionTests(unittest.TestCase):
             unavailable.bind(('127.0.0.1', 0))
             port = unavailable.getsockname()[1]
             first = endpoint._replace(netloc=f'{endpoint.username}@127.0.0.1:{port}').geturl()
-            result = subprocess.run(
-                [str(remote.OPTIONS.probe.resolve()), url, 'HEAD', '--retry-after', first],
-                cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
-            )
-        self.assertRegex(result.stderr, rb'first load: .*ssh: connect to host 127\.0\.0\.1 port \d+')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        report = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
+            connection_error = rb'first load: .*ssh: connect to host 127\.0\.0\.1 port \d+'
+            for initial, args, diagnostic in (
+                ('connection', ['--retry-after', first], connection_error),
+                ('unused-short-name', ['--retry-after', first, '--unused-short-socket-name'], connection_error),
+                ('publication', ['--retry-owner-conflict'], rb'first load: .*record owned SSH control socket:.*File exists'),
+            ):
+                with self.subTest(initial=initial):
+                    result = subprocess.run(
+                        [str(remote.OPTIONS.probe.resolve()), url, 'HEAD', *args],
+                        cwd=f.cwd, env=dict(f.env, TMPDIR='/tmp'),
+                        input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+                    )
+                    self.assertRegex(result.stderr, diagnostic)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = [json.loads(line) for line in result.stdout.splitlines()]
+                    self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
     def test_ssh_owner_record_is_published_with_either_atomic_operation(self):

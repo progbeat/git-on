@@ -1156,16 +1156,13 @@ impl Drop for Remote {
             let _drawing = crate::terminal_ui::native_terminal_lease(true);
             eprintln!("git-on: owned remote transport shutdown failed: {error:#}");
         } else if self.registered_ssh_start
-            && self.socket_owner.is_none()
-            && [SSH_CONTROL_SOCKET, SHORT_SSH_CONTROL_SOCKET]
-                .into_iter()
-                .all(|name| {
-                    fs::symlink_metadata(self.run.join(name))
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                })
+            && self.socket.as_ref().is_some_and(|socket| {
+                fs::symlink_metadata(socket)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
         {
-            // The failed start left no endpoint to recover. Release its marker
-            // so library callers can retry in the same run directory.
+            // After shutdown there is no endpoint to recover. Release our
+            // marker so library callers can retry in the same run directory.
             let _ = fs::remove_file(self.run.join(SSH_MASTER_MARKER));
         }
     }
@@ -1188,38 +1185,34 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
         }
         result => result,
     };
-    let Some((identity, value)) = file.ok().and_then(read_socket_record) else {
-        if fs::symlink_metadata(run.join(SSH_MASTER_MARKER))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+    let short = run.join(SHORT_SSH_CONTROL_SOCKET);
+    if let Some((identity, value)) = file.ok().and_then(read_socket_record) {
+        let alternate =
+            (socket.file_name() == Some(OsStr::new(SSH_CONTROL_SOCKET))).then_some(short.as_path());
+        if let Some(owned) = std::iter::once(socket)
+            .chain(alternate)
+            .find(|path| owned_socket(path, &identity))
         {
-            let short = run.join(SHORT_SSH_CONTROL_SOCKET);
-            for path in [socket, &short] {
-                if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
-                    && !endpoint_absent(path)?
-                {
-                    bail!("SSH ownership record is unavailable for a live control socket");
-                }
+            // A matching record with malformed client provenance must retain
+            // the run so shutdown can be retried.
+            let owner = serde_json::from_value::<SocketOwner>(value)
+                .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
+            return stop_owned_connection(owned, &owner);
+        }
+    }
+    // A missing or stale record cannot identify an endpoint from this start.
+    if fs::symlink_metadata(run.join(SSH_MASTER_MARKER))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+    {
+        for path in [socket, &short] {
+            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+                && !endpoint_absent(path)?
+            {
+                bail!("SSH ownership record is unavailable for a live control socket");
             }
         }
-        return Ok(());
-    };
-    let alternate;
-    let socket = if owned_socket(socket, &identity) {
-        socket
-    } else if socket.file_name() == Some(OsStr::new(SSH_CONTROL_SOCKET)) {
-        alternate = socket.with_file_name(SHORT_SSH_CONTROL_SOCKET);
-        if !owned_socket(&alternate, &identity) {
-            return Ok(());
-        }
-        alternate.as_path()
-    } else {
-        return Ok(());
-    };
-    // Once socket ownership is established, malformed client provenance is a
-    // recoverable shutdown failure, not permission to unlink a live socket.
-    let owner = serde_json::from_value::<SocketOwner>(value)
-        .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
-    stop_owned_connection(socket, &owner)
+    }
+    Ok(())
 }
 fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
     if !file.metadata().ok()?.is_file() {
@@ -1754,6 +1747,31 @@ mod tests {
         drop(listener);
         stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap();
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn recovery_keeps_a_live_endpoint_when_the_registered_owner_is_stale() {
+        let run = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = run.path().join(SSH_CONTROL_SOCKET);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        File::create(run.path().join(SSH_MASTER_MARKER)).unwrap();
+        fs::write(
+            run.path().join(SSH_CONTROL_OWNER_FILE),
+            serde_json::to_vec(&SocketOwner {
+                format: "git-on-ssh-control-v1".into(),
+                device: metadata.dev(),
+                inode: metadata.ino() ^ 1,
+                client: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let error = stop_connection(&socket).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unavailable for a live control socket"));
+        assert!(socket.exists());
     }
 
     #[test]

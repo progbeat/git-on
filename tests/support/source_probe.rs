@@ -40,9 +40,31 @@ fn main() -> Result<()> {
             run.path(),
         )
     };
-    if let Some(pair) = args[2..].windows(2).find(|pair| pair[0] == "--retry-after") {
-        let error = load(&pair[1]).expect_err("the initial load must fail");
+    let conflicting_owner = args
+        .iter()
+        .any(|arg| arg == "--retry-owner-conflict")
+        .then(|| run.path().join(git_on::remote::SSH_CONTROL_OWNER_FILE));
+    if let Some(path) = &conflicting_owner {
+        std::fs::write(path, b"existing owner")?;
+    }
+    if args.iter().any(|arg| arg == "--unused-short-socket-name") {
+        std::fs::write(run.path().join("ssh"), b"unrelated file")?;
+    }
+    let initial = args[2..]
+        .windows(2)
+        .find(|pair| pair[0] == "--retry-after")
+        .map(|pair| pair[1].as_os_str())
+        .or_else(|| conflicting_owner.as_ref().map(|_| source.as_os_str()));
+    if let Some(initial) = initial {
+        let error = load(initial).expect_err("the initial load must fail");
         eprintln!("first load: {error:#}");
+    }
+    if let Some(path) = &conflicting_owner {
+        anyhow::ensure!(
+            std::fs::read(path)? == b"existing owner",
+            "owner file was replaced"
+        );
+        std::fs::remove_file(path)?;
     }
     let loaded = load(source);
     let snapshot = match loaded {
