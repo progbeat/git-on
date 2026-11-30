@@ -437,8 +437,9 @@ class CliTests(RepositoryTest):
     def test_cleanup_rejects_unrelated_missing_and_symlinked_directories(self):
         unrelated = self.root / "unrelated"
         unrelated.mkdir(mode=0o700)
-        foreign_lock = unrelated / ".lock-12345678-1234-1234-1234-123456789abc"
+        foreign_lock = unrelated / ".git-on-lock-12345678-1234-1234-1234-123456789abc"
         foreign_lock.touch(mode=0o600)
+        foreign_lock.write_text("not a git-on lock")
         sentinel = unrelated / "sentinel"
         sentinel.write_text("preserve")
         alias = self.root / "alias"
@@ -447,6 +448,8 @@ class CliTests(RepositoryTest):
             with self.subTest(target=target):
                 result = self.cleanup_run(target)
                 self.assertNotEqual(result.returncode, 0)
+                if target == unrelated:
+                    self.assertIn(b"invalid temporary run lock", result.stderr)
                 self.assertEqual(sentinel.read_text(), "preserve")
                 self.assertEqual(set(unrelated.iterdir()), {foreign_lock, sentinel})
                 self.assertTrue(alias.is_symlink())

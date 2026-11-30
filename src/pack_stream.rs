@@ -612,12 +612,13 @@ impl Pack {
                 match &mut self.sink {
                     EntrySink::Inline(decoder) => decoder.accept(entry, count == 1, original)?,
                     EntrySink::Deferred { enqueue, requested } => {
+                        // Avoid copying curl's borrowed input for requested blobs.
+                        // Retryable spill failures may require recompression.
                         if count != 1
                             && matches!(&entry.body, EntryBody::Object(object)
                             if object.kind == ObjectType::Blob && !requested.contains(&object.oid))
                         {
-                            // Retained delta bases outlive curl's borrowed input.
-                            // Save their original compressed encoding when it is available.
+                            // Save the available wire encoding of potential delta bases.
                             entry.encoding = original.map(<[u8]>::to_vec);
                         }
                         if enqueue(entry, count == 1)? {
