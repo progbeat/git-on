@@ -827,11 +827,8 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
     // must never wait behind an owned operation that the run no longer needs.
     git_on::git::stop_operations();
 
-    let mut transport_cleanup_failure = None;
-    if let Some(snapshot) = &observed {
-        if let Err(error) = snapshot.stop_remote_transport() {
-            transport_cleanup_failure = Some(error);
-        }
+    let transport_cleanup = if let Some(snapshot) = &observed {
+        let cleanup = snapshot.stop_remote_transport_for_cleanup();
         if let Some(failure) = snapshot.remote_failure() {
             result = Err(anyhow::anyhow!(
                 "remote object loading failed; execution incomplete: {failure}"
@@ -841,17 +838,19 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
         if let Err(e) = report_metrics(snapshot, measured_backend) {
             result = Err(e);
         }
-    }
+        cleanup
+    } else {
+        // Preparation can start an SSH master before returning a snapshot.
+        Ok(true)
+    };
 
     let cleanup_result = (|| -> Result<()> {
-        if let Some(error) = transport_cleanup_failure {
-            return Err(error).with_context(|| {
-                format!(
-                    "owned remote transport shutdown failed; recovery state retained at {}",
-                    dir.display()
-                )
-            });
-        }
+        let recover_ssh = transport_cleanup.with_context(|| {
+            format!(
+                "owned remote transport shutdown failed; recovery state retained at {}",
+                dir.display()
+            )
+        })?;
         if mount_is_ours(&dir, &id)? {
             bail!(
                 "temporary mount remains at {}; use --cleanup after stopping its users",
@@ -859,10 +858,10 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
             );
         }
         ensure_unmounted(&dir)?;
-        // Release the completed SSH startup marker using its known socket path.
         drop(observed.take());
-        // Also cover errors before an observed Snapshot could be returned.
-        git_on::remote::stop_connection(&dir.join("ssh-control"))?;
+        if recover_ssh {
+            git_on::remote::stop_connection(&dir.join("ssh-control"))?;
+        }
         recovery::cleanup_native_files(&dir, &id)?;
         #[cfg(target_os = "macos")]
         git_on::platform::cleanup_nfs_socket(&id)?;

@@ -1045,11 +1045,16 @@ impl Remote {
     }
 
     pub fn stop_transport(&self) -> Result<()> {
+        self.stop_transport_for_cleanup().map(|_| ())
+    }
+
+    pub(crate) fn stop_transport_for_cleanup(&self) -> Result<bool> {
         self.stop_demand_channels()?;
         if let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) {
-            stop_owned_connection(socket, owner)?;
+            let confirmed = stop_owned_connection(socket, owner)?;
+            return Ok(!confirmed);
         }
-        Ok(())
+        Ok(false)
     }
     fn record_socket_owner(&mut self, client: &ControlClient) -> Result<()> {
         let Some(socket) = &self.socket else {
@@ -1227,7 +1232,7 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
             // the run so shutdown can be retried.
             let owner = serde_json::from_value::<SocketOwner>(value)
                 .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
-            return stop_owned_connection(path, &owner);
+            return stop_owned_connection(path, &owner).map(|_| ());
         }
     }
     // Either name can identify the owned socket. Retain the run if a lookup
@@ -1324,18 +1329,22 @@ fn owned_socket(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
             && metadata.ino() == owner.inode
     }))
 }
-fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<()> {
+// Shutdown is confirmed by a mux acknowledgement or by removing a verified
+// disconnected socket. A socket that changes names still needs recovery.
+fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
     if !owned_socket(socket, owner)? {
-        return Ok(());
+        return Ok(false);
     }
-    if remove_disconnected_socket(socket, owner)? {
-        return Ok(());
+    match remove_disconnected_socket(socket, owner)? {
+        SocketState::Live => (),
+        SocketState::Removed => return Ok(true),
+        SocketState::Unmatched => return Ok(false),
     }
     if let Some(client) = &owner.client {
         client.validate()?;
     }
     if !owned_socket(socket, owner)? {
-        return Ok(());
+        return Ok(false);
     }
     // A digest followed by exec(path), or even an open executable fd, still
     // permits replacement/in-place mutation between validation and execution.
@@ -1343,18 +1352,26 @@ fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<()> {
     // selected-client bytes, including script wrappers or legacy PATH clients.
     let deadline = Instant::now() + Duration::from_secs(1);
     if let Err(error) = terminate_owned_master(socket, owner, deadline) {
-        if remove_disconnected_socket(socket, owner)? {
-            return Ok(());
-        }
-        return Err(error).context("owned SSH mux shutdown failed; retain the run for --cleanup");
+        return match remove_disconnected_socket(socket, owner)? {
+            SocketState::Live => {
+                Err(error).context("owned SSH mux shutdown failed; retain the run for --cleanup")
+            }
+            SocketState::Removed => Ok(true),
+            SocketState::Unmatched => Ok(false),
+        };
     }
     while owned_socket(socket, owner)? && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if owned_socket(socket, owner)? && !remove_disconnected_socket(socket, owner)? {
+    if owned_socket(socket, owner)?
+        && matches!(
+            remove_disconnected_socket(socket, owner)?,
+            SocketState::Live
+        )
+    {
         bail!("owned SSH shutdown did not close its control socket; retain the run for --cleanup");
     }
-    Ok(())
+    Ok(true)
 }
 fn terminate_owned_master(socket: &Path, owner: &SocketOwner, deadline: Instant) -> Result<()> {
     let mut stream = loop {
@@ -1455,23 +1472,26 @@ fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<(
     }
     Ok(())
 }
-fn remove_disconnected_socket(socket: &Path, owner: &SocketOwner) -> Result<bool> {
+enum SocketState {
+    Live,
+    Removed,
+    Unmatched,
+}
+
+fn remove_disconnected_socket(socket: &Path, owner: &SocketOwner) -> Result<SocketState> {
     if !endpoint_absent(socket)? {
-        return Ok(false);
+        return Ok(SocketState::Live);
     }
     // SIGKILL of a master can leave a pathname after the listener closes.
     // Recheck ownership immediately before removing only that stale node.
-    if owned_socket(socket, owner)? {
-        match fs::remove_file(socket) {
-            Ok(()) => {}
-            // OpenSSH may remove its own node after the ownership check.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).context("remove disconnected owned SSH control socket")
-            }
-        }
+    if !owned_socket(socket, owner)? {
+        return Ok(SocketState::Unmatched);
     }
-    Ok(true)
+    match fs::remove_file(socket) {
+        Ok(()) => Ok(SocketState::Removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SocketState::Unmatched),
+        Err(error) => Err(error).context("remove disconnected owned SSH control socket"),
+    }
 }
 fn endpoint_absent(socket: &Path) -> Result<bool> {
     let (_stream, error) = connect_control_endpoint(socket)?;

@@ -772,15 +772,22 @@ impl Snapshot {
         Ok(())
     }
     pub fn stop_remote_transport(&self) -> Result<()> {
+        self.stop_remote_transport_for_cleanup().map(|_| ())
+    }
+
+    /// Stop the live transport and report whether SSH recovery is still needed.
+    #[doc(hidden)]
+    pub fn stop_remote_transport_for_cleanup(&self) -> Result<bool> {
         crate::git::stop_operations();
         let state = self.state()?;
-        if let Some(remote) = &state.remote {
-            remote.stop_transport()?;
-        }
+        let recover_ssh = state
+            .remote
+            .as_ref()
+            .map_or(Ok(false), |remote| remote.stop_transport_for_cleanup())?;
         if let Some(git) = &state.local_git {
             git.stop()?;
         }
-        Ok(())
+        Ok(recover_ssh)
     }
     pub fn finish_remote_reads(&self) {
         if let Some(completion) = &self.response_completion {
