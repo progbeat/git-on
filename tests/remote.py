@@ -2695,10 +2695,19 @@ print('delta payload verified')
                 while not nested_ready.exists() and nested.poll() is None and time.monotonic() < deadline:
                     time.sleep(.02)
                 self.assertTrue(nested_ready.exists(), 'nested scratch mount did not start')
-                guarded = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
-                                         capture_output=True, timeout=20)
+                # An inaccessible RAM directory can leave ownership in the run
+                # directory. Stop the live master before checking nested mounts.
+                (directory / 'ssh-control-owner').write_bytes(record)
+                owner.unlink()
+                owned.chmod(0o600)
+                try:
+                    guarded = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
+                                             capture_output=True, timeout=20)
+                finally:
+                    owned.chmod(0o700)
                 self.assertNotEqual(guarded.returncode, 0)
                 self.assertIn(b'a mount remains below', guarded.stderr)
+                self.assertTrue(select.select([master_fd], [], [], 5)[0])
                 self.assertEqual((Path(nested_ready.read_text()) / 'keep').read_text(), 'nested mount')
             finally:
                 if nested.poll() is None:

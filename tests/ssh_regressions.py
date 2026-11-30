@@ -102,6 +102,30 @@ class SshRegressionTests(unittest.TestCase):
                 self.assertEqual([row['data'] for row in rows if 'data' in row], ['expected\n'])
                 self.assertEqual(list(f.root.glob('*/ssh-control')), [])
 
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
+    def test_cleanup_keeps_live_ssh_endpoint_on_metadata_error(self):
+        f = self.f
+        for unreadable in ('.ssh-master', 'ssh-control'):
+            with self.subTest(unreadable=unreadable):
+                run = f.root / f'run-{unreadable}'
+                run.mkdir(mode=0o700)
+                (run / f'.git-on-lock-{uuid.uuid4()}').touch(mode=0o600)
+                (run / '.ssh-master').touch()
+                path = run / 'ssh-control'
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(path))
+                    listener.listen()
+                    result = subprocess.run(
+                        ['strace', '-P', str(run / unreadable), '-e', 'trace=newfstatat,statx',
+                         '-e', 'inject=newfstatat,statx:error=EIO',
+                         str(remote.OPTIONS.binary.resolve()), '--cleanup', str(run)],
+                        cwd=f.cwd, env=f.env, capture_output=True, timeout=20,
+                    )
+                    self.assertIn(b'(INJECTED)', result.stderr)
+                    self.assertEqual(result.returncode, 125, result.stderr)
+                    self.assertIn(b'git-on: Input/output error', result.stderr)
+                    self.assertTrue(path.is_socket())
+
     def shutdown_selected_client_outside_path(self, selection, recovery):
         f = remote.Fixture()
         self.addCleanup(f.close)

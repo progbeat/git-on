@@ -1050,15 +1050,15 @@ impl Remote {
         };
         if let Some(owner) = &self.socket_owner {
             anyhow::ensure!(
-                owned_socket(socket, owner),
+                owned_socket(socket, owner)?,
                 "owned SSH control connection changed during preparation"
             );
             return Ok(());
         }
-        let metadata = match fs::symlink_metadata(socket) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).context("inspect owned SSH control socket"),
+        let Some(metadata) =
+            metadata_if_present(socket).context("inspect owned SSH control socket")?
+        else {
+            return Ok(());
         };
         if !metadata.file_type().is_socket() {
             bail!("owned SSH control path is not a socket");
@@ -1194,33 +1194,33 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(directory.join(SSH_CONTROL_OWNER_FILE))
     };
-    let file = match open_record(&directory) {
-        Err(error) if directory != run && error.kind() == std::io::ErrorKind::NotFound => {
-            open_record(run)
-        }
-        result => result,
-    };
     let short = run.join(SHORT_SSH_CONTROL_SOCKET);
-    if let Some((identity, value)) = file.ok().and_then(read_socket_record) {
-        let alternate =
-            (socket.file_name() == Some(OsStr::new(SSH_CONTROL_SOCKET))).then_some(short.as_path());
-        if let Some(owned) = std::iter::once(socket)
-            .chain(alternate)
-            .find(|path| owned_socket(path, &identity))
-        {
+    let alternate =
+        (socket.file_name() == Some(OsStr::new(SSH_CONTROL_SOCKET))).then_some(short.as_path());
+    // Scratch preparation may have stored ownership in the run directory.
+    let locations = std::iter::once(directory.as_path()).chain((directory != run).then_some(run));
+    for location in locations {
+        let Some((identity, value)) = open_record(location).ok().and_then(read_socket_record)
+        else {
+            continue;
+        };
+        for path in std::iter::once(socket).chain(alternate) {
+            if !owned_socket(path, &identity)? {
+                continue;
+            }
             // A matching record with malformed client provenance must retain
             // the run so shutdown can be retried.
             let owner = serde_json::from_value::<SocketOwner>(value)
                 .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
-            return stop_owned_connection(owned, &owner);
+            return stop_owned_connection(path, &owner);
         }
     }
     // A missing or stale record cannot identify an endpoint from this start.
-    if fs::symlink_metadata(run.join(SSH_MASTER_MARKER))
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+    if metadata_if_present(&run.join(SSH_MASTER_MARKER))?
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() == 0)
     {
         for path in [socket, &short] {
-            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+            if metadata_if_present(path)?.is_some_and(|metadata| metadata.file_type().is_socket())
                 && !endpoint_absent(path)?
             {
                 bail!("SSH ownership record is unavailable for a live control socket");
@@ -1261,17 +1261,24 @@ fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
     };
     Some((identity, value))
 }
-fn owned_socket(socket: &Path, owner: &SocketOwner) -> bool {
+fn metadata_if_present(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+fn owned_socket(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
     // Type alone is insufficient: a socket may be hardlinked or replaced after
     // a crash. Match the recorded identity and never follow symbolic links.
-    fs::symlink_metadata(socket).is_ok_and(|metadata| {
+    Ok(metadata_if_present(socket)?.is_some_and(|metadata| {
         metadata.file_type().is_socket()
             && metadata.dev() == owner.device
             && metadata.ino() == owner.inode
-    })
+    }))
 }
 fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<()> {
-    if !owned_socket(socket, owner) {
+    if !owned_socket(socket, owner)? {
         return Ok(());
     }
     if remove_disconnected_socket(socket, owner)? {
@@ -1280,7 +1287,7 @@ fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<()> {
     if let Some(client) = &owner.client {
         client.validate()?;
     }
-    if !owned_socket(socket, owner) {
+    if !owned_socket(socket, owner)? {
         return Ok(());
     }
     // A digest followed by exec(path), or even an open executable fd, still
@@ -1294,24 +1301,24 @@ fn stop_owned_connection(socket: &Path, owner: &SocketOwner) -> Result<()> {
         }
         return Err(error).context("owned SSH mux shutdown failed; retain the run for --cleanup");
     }
-    while owned_socket(socket, owner) && Instant::now() < deadline {
+    while owned_socket(socket, owner)? && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if owned_socket(socket, owner) && !remove_disconnected_socket(socket, owner)? {
+    if owned_socket(socket, owner)? && !remove_disconnected_socket(socket, owner)? {
         bail!("owned SSH shutdown did not close its control socket; retain the run for --cleanup");
     }
     Ok(())
 }
 fn terminate_owned_master(socket: &Path, owner: &SocketOwner, deadline: Instant) -> Result<()> {
     let mut stream = loop {
-        if !owned_socket(socket, owner) {
+        if !owned_socket(socket, owner)? {
             bail!("owned SSH socket changed before shutdown");
         }
         mux_remaining(deadline)?;
         let (stream, error) = connect_control_endpoint(socket)?;
         match error {
             None => {
-                if !owned_socket(socket, owner) {
+                if !owned_socket(socket, owner)? {
                     bail!("owned SSH socket changed during shutdown connection");
                 }
                 stream.set_nonblocking(false)?;
@@ -1407,7 +1414,7 @@ fn remove_disconnected_socket(socket: &Path, owner: &SocketOwner) -> Result<bool
     }
     // SIGKILL of a master can leave a pathname after the listener closes.
     // Recheck ownership immediately before removing only that stale node.
-    if owned_socket(socket, owner) {
+    if owned_socket(socket, owner)? {
         match fs::remove_file(socket) {
             Ok(()) => {}
             // OpenSSH may remove its own node after the ownership check.
