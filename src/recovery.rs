@@ -179,8 +179,13 @@ fn temporary_files_in<'a, T>(
     candidates: impl Iterator<Item = &'a Path>,
     prepare: impl Fn(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let Some((_, id)) = find_run_lock(run)? else {
-        return prepare(run);
+    let id = match find_run_lock(run) {
+        Ok(Some((_, id))) => id,
+        Ok(None) => return prepare(run),
+        // A caller can create scratch entries in a writable, searchable parent
+        // without having permission to list it.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return prepare(run),
+        Err(error) => return Err(error.into()),
     };
     if let Some(existing) = external_files(run, kind, &id)? {
         // Keep any helper data already registered for stale-run recovery.
@@ -306,14 +311,16 @@ fn existing_shared_scratch_precedes_the_run_directory() {
         return;
     };
     let parent = parent.as_path();
-    if !is_memory_fs(parent) {
+    if !available_memory_fs(parent) {
         return;
     }
     let Ok(run) = tempfile::tempdir_in(parent) else {
         return;
     };
     let id = uuid::Uuid::new_v4().to_string();
-    File::create(run_lock(run.path(), &id)).unwrap();
+    if File::create(run_lock(run.path(), &id)).is_err() || !available_memory_fs(parent) {
+        return;
+    }
     let chosen = temporary_files_in(
         run.path(),
         Scratch::Git,
@@ -331,4 +338,25 @@ fn existing_shared_scratch_precedes_the_run_directory() {
     cleanup_native_files(run.path(), &id).unwrap();
     assert_eq!(chosen.parent(), Some(parent));
     assert_ne!(chosen, run.path());
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_creation_does_not_require_listing_the_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("scratch-parent");
+    fs::DirBuilder::new().mode(0o300).create(&parent).unwrap();
+    let listing = fs::read_dir(&parent);
+    let scratch = temporary_files_in(&parent, Scratch::Git, std::iter::empty(), |directory| {
+        Ok(tempfile::tempdir_in(directory)?)
+    });
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(scratch.unwrap().path().parent(), Some(parent.as_path()));
 }

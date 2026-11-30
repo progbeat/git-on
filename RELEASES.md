@@ -7,3 +7,6 @@
 - Keep askpass settings in memory. Use existing memory filesystems for native
   Git scratch and SSH recovery when available, with the usual temporary
   directory as a fallback. Current cleanup still recognizes older runs.
+- Library callers can retry SSH startup in the same directory after a failed
+  connection, and resolve index revisions with a writable, searchable scratch
+  parent that does not permit listing.

@@ -161,6 +161,7 @@ pub struct Remote {
     demand_url: OsString,
     socket: Option<PathBuf>,
     socket_owner: Option<SocketOwner>,
+    registered_ssh_start: bool,
     ssh: Option<OsString>,
     ssh_directory: PathBuf,
     failed: Option<String>,
@@ -460,6 +461,7 @@ impl Remote {
             demand_url: url,
             socket,
             socket_owner: None,
+            registered_ssh_start: false,
             ssh,
             ssh_directory,
             failed: None,
@@ -796,6 +798,7 @@ impl Remote {
             .mode(0o600)
             .open(self.run.join(SSH_MASTER_MARKER))
             .context("register SSH master startup")?;
+        self.registered_ssh_start = true;
         let mut candidates = vec![transport::StartingSession::spawn_foreground(command)?];
         let mut connection = None;
         let session = (|| -> Result<_> {
@@ -1152,6 +1155,18 @@ impl Drop for Remote {
         if let Err(error) = self.stop_transport() {
             let _drawing = crate::terminal_ui::native_terminal_lease(true);
             eprintln!("git-on: owned remote transport shutdown failed: {error:#}");
+        } else if self.registered_ssh_start
+            && self.socket_owner.is_none()
+            && [SSH_CONTROL_SOCKET, SHORT_SSH_CONTROL_SOCKET]
+                .into_iter()
+                .all(|name| {
+                    fs::symlink_metadata(self.run.join(name))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+        {
+            // The failed start left no endpoint to recover. Release its marker
+            // so library callers can retry in the same run directory.
+            let _ = fs::remove_file(self.run.join(SSH_MASTER_MARKER));
         }
     }
 }

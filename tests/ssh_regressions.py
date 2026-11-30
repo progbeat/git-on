@@ -18,6 +18,7 @@ import sys
 import time
 import unittest
 import uuid
+from urllib.parse import urlsplit
 from support.run_storage import run_directories, run_lock
 
 SPEC = importlib.util.spec_from_file_location('git_on_remote_fixtures', Path(__file__).with_name('remote.py'))
@@ -55,6 +56,25 @@ class SshRegressionTests(unittest.TestCase):
         f.finish(process)
         self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 1)
         self.assertEqual(list(f.root.glob('*/ssh-control')), [])
+
+    def test_failed_ssh_start_can_retry_in_the_same_run_directory(self):
+        f = self.f
+        url = f.ssh()
+        f.env['GIT_SSH_COMMAND'] += ' -o ConnectTimeout=2'
+        endpoint = urlsplit(url)
+        with socket.socket() as unavailable:
+            # Reserve the port without serving SSH so it cannot be reused by another listener.
+            unavailable.bind(('127.0.0.1', 0))
+            port = unavailable.getsockname()[1]
+            first = endpoint._replace(netloc=f'{endpoint.username}@127.0.0.1:{port}').geturl()
+            result = subprocess.run(
+                [str(remote.OPTIONS.probe.resolve()), url, 'HEAD', '--retry-after', first],
+                cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+            )
+        self.assertRegex(result.stderr, rb'first load: .*ssh: connect to host 127\.0\.0\.1 port \d+')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
     def test_ssh_owner_record_is_published_with_either_atomic_operation(self):

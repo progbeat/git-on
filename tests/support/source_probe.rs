@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use git_on::snapshot::Snapshot;
 use std::{
     env,
+    ffi::OsStr,
     io::{self, BufRead, Write},
     path::Path,
 };
@@ -28,14 +29,22 @@ fn main() -> Result<()> {
     let source = args.first().context("source required")?;
     let revision = args.get(1).context("revision required")?;
     let run = tempfile::tempdir()?;
-    let loaded = Snapshot::load_source(
-        &env::current_dir()?,
-        (source != "local").then_some(source.as_os_str()),
-        revision,
-        args.iter().any(|x| x == "--verify"),
-        args.iter().any(|x| x == "--eager"),
-        run.path(),
-    );
+    let cwd = env::current_dir()?;
+    let load = |source: &OsStr| {
+        Snapshot::load_source(
+            &cwd,
+            (source != "local").then_some(source),
+            revision,
+            args.iter().any(|x| x == "--verify"),
+            args.iter().any(|x| x == "--eager"),
+            run.path(),
+        )
+    };
+    if let Some(pair) = args[2..].windows(2).find(|pair| pair[0] == "--retry-after") {
+        let error = load(&pair[1]).expect_err("the initial load must fail");
+        eprintln!("first load: {error:#}");
+    }
+    let loaded = load(source);
     let snapshot = match loaded {
         Ok(snapshot) => snapshot,
         Err(error) => {
