@@ -69,10 +69,9 @@ filesystem. Scratch for native index revision resolution and signature
 verification can fall back from tmpfs to the private run directory. These
 paths still need to meet the [storage contract](specification.md#internal-storage-and-buffers).
 
-The current implementation still catches `SIGXFSZ` from its own writes so
-`EFBIG` follows normal cleanup. Executed commands retain the caller's signal
-disposition. The [filesystem policy](specification.md#filesystem-policy)
-leaves inherited file-size limits and signal handling to the host.
+Git-on and executed commands inherit the host's file-size limits and
+`SIGXFSZ` disposition. When a write returns `EFBIG`, it follows the ordinary
+filesystem error path.
 
 The copy backend writes verified local data into the private execution tree.
 For a network source it requests a shallow pack for the selected revision.
@@ -113,11 +112,9 @@ transferred. Processes allowed to write the mounted file can already modify
 its contents directly. If a spill is damaged, copy-up can carry that damage
 into retained ranges. See the [copy-up contract](specification.md#filesystem-policy).
 
-The current copy-up path still verifies spilled block digests before
-committing writable backing. After the backing is committed, writes,
-truncation and reads already use ordinary file I/O. Linux can use kernel
-passthrough on later opens after cached handles are released and when it can
-preserve the file's attributes.
+After the backing is committed, writes, truncation and reads use ordinary
+file I/O. Linux can use kernel passthrough on later opens after cached
+handles are released and when it can preserve the file's attributes.
 
 There is at most one decoded backing per live source inode, with unchanged
 same-OID inodes sharing a single backing. No extra immutable full copy is retained

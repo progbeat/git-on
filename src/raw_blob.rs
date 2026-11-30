@@ -180,28 +180,32 @@ fn check_installed(file: &File, path: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_verified_spill(
+fn read_spill(
     file: &File,
     size: u64,
-    blocks: &[[u8; 32]],
+    blocks: Option<&[[u8; 32]]>,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     anyhow::ensure!(
-        blocks.len() as u64 == size.div_ceil(BLOCK as u64),
+        blocks.is_none_or(|blocks| blocks.len() as u64 == size.div_ceil(BLOCK as u64)),
         "incomplete raw blob digests"
     );
     let mut bytes = vec![0; size.min((16 * BLOCK) as u64) as usize];
     let mut offset = 0;
-    for expected in blocks.chunks(16) {
+    while offset < size {
         crate::object::check_transfer()?;
         let count = (size - offset).min(bytes.len() as u64) as usize;
-        file.read_exact_at(&mut bytes[..count], offset)?;
-        for (block, expected) in bytes[..count].chunks(BLOCK).zip(expected) {
-            if &digest(block) != expected {
-                return Err(invalid("verified raw blob bytes were modified"));
+        let chunk = &mut bytes[..count];
+        file.read_exact_at(chunk, offset)?;
+        if let Some(blocks) = blocks {
+            let first = (offset / BLOCK as u64) as usize;
+            for (block, expected) in chunk.chunks(BLOCK).zip(&blocks[first..]) {
+                if &digest(block) != expected {
+                    return Err(invalid("verified raw blob bytes were modified"));
+                }
             }
         }
-        consume(&bytes[..count])?;
+        consume(chunk)?;
         offset += count as u64;
     }
     Ok(())
@@ -1293,9 +1297,13 @@ impl RawBlobs {
                 open_copy(&parent, &name, input.as_ref()).map_err(BackingError)?
             };
             created = true;
+            // Materialization exposes original bytes. Copy-up commits ordinary
+            // writable backing on the first content change, so rescanning a
+            // prepared spill adds I/O without extending its integrity guarantee.
+            let blocks = verify_materialization.then_some(object.blocks.as_ref());
             if let Some(input) = input {
                 if !cloned {
-                    read_verified_spill(&input, size, &object.blocks, |bytes| {
+                    read_spill(&input, size, blocks, |bytes| {
                         write_payload(&mut output, bytes, crate::object::check_transfer)
                             .map_err(backing_error)
                     })?;
@@ -1319,13 +1327,12 @@ impl RawBlobs {
                 }
             }
             if object.file {
-                // A linked or cloned name is provisional. Check its contents
-                // before the write operation can publish writable backing.
                 check_installed(&output, path, size)?;
-                if cloned {
-                    read_verified_spill(&output, size, &object.blocks, |_| Ok(()))?;
+                if cloned && blocks.is_some() {
+                    read_spill(&output, size, blocks, |_| Ok(()))?;
                 }
             }
+            crate::object::check_transfer()?;
             let result = use_file(&output)?;
             if exclusive {
                 if let Err(error) = store.forget_blob(oid) {
@@ -1813,31 +1820,87 @@ mod tests {
         assert!(store.get(oid).unwrap().is_none());
     }
     #[test]
-    fn installing_or_promoting_a_spill_rejects_corruption() {
-        for exclusive in [None, Some(true), Some(false)] {
+    fn promoting_a_spill_uses_prepared_bytes_without_block_digests() {
+        for exclusive in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut store = RawBlobs::disk_only(directory.path()).unwrap();
-            let data = vec![b'x'; BLOCK + 3];
-            let oid = Oid::hash_object(ObjectType::Blob, &data).unwrap();
-            let original = store.insert(oid, data.len(), data.as_slice()).unwrap();
-            original.corrupt_for_test().unwrap();
-            let destination = directory.path().join("destination");
-            let result = if let Some(exclusive) = exclusive {
-                store
-                    .promote::<()>(oid, &destination, exclusive, |_| {
-                        panic!("corrupted source accepted")
-                    })
-                    .map(|_| ())
-            } else {
-                store.install_spill(oid, &destination).map(|_| ())
-            };
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("bytes were modified"));
-            assert!(!destination.exists());
-            assert!(store.failure().is_some());
+            let mut bytes = vec![b'x'; BLOCK + 3];
+            let oid = Oid::hash_object(ObjectType::Blob, &bytes).unwrap();
+            store.insert(oid, bytes.len(), bytes.as_slice()).unwrap();
+            store
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .get_mut(&oid)
+                .unwrap()
+                .blocks = Box::new([]);
+
+            let target = directory.path().join("writable");
+            let (file, size, ()) = store
+                .promote(oid, &target, exclusive, |file| file.write_all_at(b"y", 0))
+                .unwrap();
+            assert_eq!(size, bytes.len() as u64);
+            bytes[0] = b'y';
+            let mut actual = vec![0; bytes.len()];
+            file.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, bytes);
         }
+    }
+    #[test]
+    fn cancelled_promotion_keeps_the_prepared_spill() {
+        const CHILD: &str = "GIT_ON_TEST_CANCEL_SPILL_PROMOTION";
+        if std::env::var_os(CHILD).is_none() {
+            // Cancellation is process-wide. Use an isolated test process.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "raw_blob::tests::cancelled_promotion_keeps_the_prepared_spill",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = RawBlobs::disk_only(directory.path()).unwrap();
+        let data = b"prepared spill";
+        let oid = Oid::hash_object(ObjectType::Blob, data).unwrap();
+        store.insert(oid, data.len(), data.as_slice()).unwrap();
+
+        crate::git::stop_operations();
+        let target = directory.path().join("writable");
+        let error = store
+            .promote::<()>(oid, &target, true, |_| {
+                panic!("cancelled promotion must skip the mutation")
+            })
+            .unwrap_err();
+        assert!(crate::object::is_cancelled(&error));
+        assert!(!target.exists());
+        assert!(store.get(oid).unwrap().is_some());
+    }
+    #[test]
+    fn installing_a_spill_rejects_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = RawBlobs::disk_only(directory.path()).unwrap();
+        let data = vec![b'x'; BLOCK + 3];
+        let oid = Oid::hash_object(ObjectType::Blob, &data).unwrap();
+        let original = store.insert(oid, data.len(), data.as_slice()).unwrap();
+        original.corrupt_for_test().unwrap();
+        let destination = directory.path().join("destination");
+        assert!(store
+            .install_spill(oid, &destination)
+            .unwrap_err()
+            .to_string()
+            .contains("bytes were modified"));
+        assert!(!destination.exists());
+        assert!(store.failure().is_some());
     }
     #[test]
     fn large_hot_cache_retains_two_objects_over_the_former_byte_limit() {

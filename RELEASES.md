@@ -1,5 +1,6 @@
-# 1.5.4
+# 1.5.5
 <!-- Bump: patch -->
 
-- Allow remote runs with a custom Git helper directory and let native Git
-  select its helpers.
+- Skip redundant spill verification when preparing a mounted file's first
+  content change. Reads of unchanged files continue to verify original data.
+- Respect the inherited host disposition of the file-size limit signal.

@@ -194,6 +194,9 @@ git on --cleanup /path/to/stale-temporary-directory
 
 Cleanup refuses active locked runs and unmounts only matching git-on
 filesystems. Stop any processes using a busy mount before trying again.
+The command requires a completed recovery record. An interruption during
+its initial creation can leave an unregistered temporary directory before
+any mount or SSH session starts.
 Cleanup leaves source repositories unchanged. If a ref recorded by 1.5.2
 still exists in the source repository, cleanup retains the recovery record and
 directs you to the 1.5.2 cleanup command. Clean up those runs with 1.5.2 before upgrading. If the source repository loses an unread object during a
