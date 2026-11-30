@@ -308,13 +308,13 @@ impl Git {
             crate::terminal_ui::core_askpass(command, program);
         }
     }
-    pub(crate) fn demand_session_compatible(&self) -> Result<bool> {
+    pub(crate) fn demand_session_compatible(&self) -> bool {
         // Reject server and validation policies the direct loader cannot honor.
         let protocol = self.config_value("protocol.version");
         let fsck = self
             .config_value("fetch.fsckobjects")
             .or_else(|| self.config_value("transfer.fsckobjects"));
-        if protocol.is_some_and(|value| value != Some(OsStr::new("2")))
+        let unsupported = protocol.is_some_and(|value| value != Some(OsStr::new("2")))
             || fsck.is_some_and(|value| {
                 value
                     .and_then(OsStr::to_str)
@@ -325,24 +325,8 @@ impl Git {
                     self.selected_remote_property(key),
                     Some(b"uploadpack" | b"vcs" | b"serveroption")
                 )
-            })
-        {
-            return Ok(false);
-        }
-
-        let Some(inherited) = std::env::var_os("GIT_EXEC_PATH") else {
-            return Ok(true);
-        };
-        // Git exports its standard helper directory to external subcommands.
-        // A custom directory can replace the Git helpers we rely on.
-        let mut command = self.command(None);
-        read_only(&mut command)
-            .arg("--exec-path")
-            .env_remove("GIT_EXEC_PATH")
-            .stdin(Stdio::null());
-        let result = run(command, true)?;
-        Ok(result.status.success()
-            && result.stdout.strip_suffix(b"\n") == Some(inherited.as_bytes()))
+            });
+        !unsupported
     }
     fn config_value(&self, key: &str) -> Option<Option<&OsStr>> {
         self.config
