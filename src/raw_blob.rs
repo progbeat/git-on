@@ -1877,7 +1877,9 @@ mod tests {
         crate::git::stop_operations();
         let target = directory.path().join("writable");
         let error = store
-            .promote(oid, &target, true, |file| file.write_all_at(b"x", 0))
+            .promote::<()>(oid, &target, true, |_| {
+                panic!("cancelled promotion must skip the mutation")
+            })
             .unwrap_err();
         assert!(crate::object::is_cancelled(&error));
         assert!(!target.exists());
