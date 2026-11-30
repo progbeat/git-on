@@ -39,6 +39,17 @@ fn ssh_control_path(run: &Path) -> PathBuf {
     }
 }
 
+fn register_ssh_master_start(run: &Path, socket: &Path) -> Result<()> {
+    let name = socket
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("missing SSH control socket name")?;
+    write_recovery_record_directly(run, SSH_MASTER_MARKER, |marker| {
+        Ok(writeln!(marker, "{name}")?)
+    })
+    .context("register SSH master startup")
+}
+
 fn require_native_git(cwd: &Path) -> Result<()> {
     let mut command = Command::new("git");
     crate::git::read_only(&mut command)
@@ -792,12 +803,8 @@ impl Remote {
             .env("SSH_ASKPASS", "/bin/false");
         // Identify runs that started a master even if its ownership record or
         // the link to external scratch is unavailable during recovery.
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(self.run.join(SSH_MASTER_MARKER))
-            .context("register SSH master startup")?;
+        let socket = self.socket.as_deref().context("no SSH control socket")?;
+        register_ssh_master_start(&self.run, socket)?;
         self.registered_ssh_start = true;
         let mut candidates = vec![transport::StartingSession::spawn_foreground(command)?];
         let mut connection = None;
@@ -1096,7 +1103,7 @@ impl Remote {
                     // atomic operation is available in the run directory.
                     // The startup marker protects a live endpoint if this
                     // write is interrupted.
-                    write_owner_record_directly(directory, |record| {
+                    write_recovery_record_directly(directory, SSH_CONTROL_OWNER_FILE, |record| {
                         Ok(serde_json::to_writer(record, owner)?)
                     })
                 }
@@ -1185,7 +1192,7 @@ impl Drop for Remote {
 }
 /// Stop only the control connection in a validated run's private directory.
 /// Recovery callers must validate and lock that run before invoking this.
-/// The standard socket path also recognizes the short name through its recorded identity.
+/// Runs with older markers can still match either socket name by recorded identity.
 pub fn stop_connection(socket: &Path) -> Result<()> {
     let run = socket.parent().unwrap();
     let directory = crate::recovery::recovery_files(run);
@@ -1220,11 +1227,17 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     // Preserve the run when scratch could not be inspected and no record
     // established ownership.
     directory?;
-    // A missing or stale record cannot identify an endpoint from this start.
-    if metadata_if_present(&run.join(SSH_MASTER_MARKER))?
-        .is_some_and(|metadata| metadata.is_file() && metadata.len() == 0)
-    {
-        for path in [socket, &short] {
+    // The startup marker narrows the liveness check when no owner matched.
+    // A verified device/inode match can still identify a renamed socket.
+    if let Some(marker) = read_ssh_start_marker(run)? {
+        let standard = run.join(SSH_CONTROL_SOCKET);
+        let paths = match marker.as_slice() {
+            b"ssh-control\n" => [Some(standard.as_path()), None],
+            b"ssh\n" => [Some(short.as_path()), None],
+            // Legacy empty markers and interrupted writes lack an exact name.
+            _ => [Some(socket), Some(short.as_path())],
+        };
+        for path in paths.into_iter().flatten() {
             if metadata_if_present(path)?.is_some_and(|metadata| metadata.file_type().is_socket())
                 && !endpoint_absent(path)?
             {
@@ -1234,14 +1247,32 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn write_owner_record_directly(
+fn read_ssh_start_marker(run: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = run.join(SSH_MASTER_MARKER);
+    let Some(metadata) = metadata_if_present(&path)?.filter(fs::Metadata::is_file) else {
+        return Ok(None);
+    };
+    if metadata.len() == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut name = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?
+        .take((SSH_CONTROL_SOCKET.len() + 2) as u64)
+        .read_to_end(&mut name)?;
+    Ok(Some(name))
+}
+fn write_recovery_record_directly(
     directory: &Path,
+    name: &str,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     // Create the exact name exclusively and remove it on a returned write
     // error. On Unix, keeping the file needs neither rename nor hard links.
     let mut record = tempfile::Builder::new()
-        .prefix(SSH_CONTROL_OWNER_FILE)
+        .prefix(name)
         .rand_bytes(0)
         .tempfile_in(directory)?;
     write(record.as_file_mut())?;
@@ -1771,8 +1802,9 @@ mod tests {
 
     #[test]
     fn recovery_matches_the_short_control_socket_by_identity() {
-        for unavailable_scratch in [false, true] {
+        for (unavailable_scratch, renamed) in [(false, false), (true, false), (false, true)] {
             let run = tempfile::tempdir_in("/tmp").unwrap();
+            let standard = run.path().join(SSH_CONTROL_SOCKET);
             if unavailable_scratch {
                 let id = uuid::Uuid::new_v4().to_string();
                 File::create(crate::recovery::run_lock(run.path(), &id)).unwrap();
@@ -1783,14 +1815,21 @@ mod tests {
                     run.path().join(".ssh-recovery"),
                 )
                 .unwrap();
-                let error = stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap_err();
+                let error = stop_connection(&standard).unwrap_err();
                 assert_eq!(
                     error.downcast_ref::<std::io::Error>().unwrap().kind(),
                     std::io::ErrorKind::NotADirectory
                 );
             }
             let socket = run.path().join(SHORT_SSH_CONTROL_SOCKET);
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let listener = if renamed {
+                register_ssh_master_start(run.path(), &standard).unwrap();
+                let listener = std::os::unix::net::UnixListener::bind(&standard).unwrap();
+                fs::rename(&standard, &socket).unwrap();
+                listener
+            } else {
+                std::os::unix::net::UnixListener::bind(&socket).unwrap()
+            };
             let metadata = fs::symlink_metadata(&socket).unwrap();
             fs::write(
                 run.path().join(SSH_CONTROL_OWNER_FILE),
@@ -1804,7 +1843,7 @@ mod tests {
             )
             .unwrap();
             drop(listener);
-            stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap();
+            stop_connection(&standard).unwrap();
             assert!(!socket.exists());
         }
     }
@@ -1812,7 +1851,7 @@ mod tests {
     #[test]
     fn direct_owner_publication_can_retry_after_a_write_error() {
         let run = tempfile::tempdir().unwrap();
-        let error = write_owner_record_directly(run.path(), |record| {
+        let error = write_recovery_record_directly(run.path(), SSH_CONTROL_OWNER_FILE, |record| {
             record.write_all(b"{")?;
             Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
         })
@@ -1824,7 +1863,10 @@ mod tests {
                 .raw_os_error(),
             Some(libc::ENOSPC)
         );
-        write_owner_record_directly(run.path(), |record| Ok(record.write_all(b"{}")?)).unwrap();
+        write_recovery_record_directly(run.path(), SSH_CONTROL_OWNER_FILE, |record| {
+            Ok(record.write_all(b"{}")?)
+        })
+        .unwrap();
         assert_eq!(
             fs::read(run.path().join(SSH_CONTROL_OWNER_FILE)).unwrap(),
             b"{}"
@@ -1837,7 +1879,10 @@ mod tests {
         let socket = run.path().join(SSH_CONTROL_SOCKET);
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let metadata = fs::symlink_metadata(&socket).unwrap();
-        File::create(run.path().join(SSH_MASTER_MARKER)).unwrap();
+        File::create(run.path().join(SSH_MASTER_MARKER))
+            .unwrap()
+            .set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
         fs::write(
             run.path().join(SSH_CONTROL_OWNER_FILE),
             serde_json::to_vec(&SocketOwner {
@@ -1854,6 +1899,31 @@ mod tests {
             .to_string()
             .contains("unavailable for a live control socket"));
         assert!(socket.exists());
+    }
+
+    #[test]
+    fn recovery_checks_only_the_socket_selected_at_startup() {
+        for (selected, unused) in [
+            (SSH_CONTROL_SOCKET, SHORT_SSH_CONTROL_SOCKET),
+            (SHORT_SSH_CONTROL_SOCKET, SSH_CONTROL_SOCKET),
+        ] {
+            let run = tempfile::tempdir_in("/tmp").unwrap();
+            let standard = run.path().join(SSH_CONTROL_SOCKET);
+            let selected = run.path().join(selected);
+            let unused = run.path().join(unused);
+            register_ssh_master_start(run.path(), &selected).unwrap();
+
+            let _unused_listener = std::os::unix::net::UnixListener::bind(&unused).unwrap();
+            stop_connection(&standard).unwrap();
+            assert!(unused.exists());
+
+            let _selected_listener = std::os::unix::net::UnixListener::bind(&selected).unwrap();
+            let error = stop_connection(&standard).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("unavailable for a live control socket"));
+            assert!(selected.exists());
+        }
     }
 
     #[test]

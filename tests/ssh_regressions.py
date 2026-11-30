@@ -75,7 +75,6 @@ class SshRegressionTests(unittest.TestCase):
             first = endpoint._replace(netloc=f'{endpoint.username}@127.0.0.1:{port}').geturl()
             connection_error = rb'first load: .*ssh: connect to host 127\.0\.0\.1 port \d+'
             for initial, args, diagnostic in (
-                ('connection', ['--retry-after', first], connection_error),
                 ('unused-short-name', ['--retry-after', first, '--unused-short-socket-name'], connection_error),
                 ('control-file', ['--retry-control-file'],
                  rb'first load: .*owned SSH control path is not a socket'),

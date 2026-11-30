@@ -65,8 +65,9 @@ recent read descriptor. Git-on decodes incoming Git packs from HTTPS and OpenSSH
 streams, keeping active decoder state in memory. Empty lock and group
 ownership entries identify the runtime directories. Links in the private run
 locate external Git scratch and SSH ownership records for `--cleanup`.
-An empty entry marks SSH master startup so a live endpoint remains available
-for retry when its ownership record cannot be read.
+The SSH startup marker records the selected control socket name. If its
+ownership record is unavailable and the selected endpoint is live, cleanup
+retains the run for retry. An older empty marker can refer to either name.
 
 Native index revision resolution, private repositories for remote signature
 verification, and SSH recovery try an existing writable tmpfs or ramfs
