@@ -89,12 +89,13 @@ outside Git-on's guarantee as well.
 
 ## Internal storage and buffers
 
-Git-on and its helpers may write Git-on-owned internal data to disk only
-when spilling verified objects evicted from the LRU. Keep loaded tree
-metadata and other service data in RAM. Private work directories prepared by
-Git-on for native Git and the SSH ownership record use a writable, already
-mounted in-memory filesystem when available. Otherwise they use the private
-run directory and its usual cleanup.
+Keep loaded tree metadata and other service data in RAM. Git-on and its
+helpers limit internal disk writes to verified objects evicted from the LRU,
+filesystem entries needed to identify and recover private runs, and helper files
+when the ordinary-directory fallback is used. Git-on prefers a writable,
+already mounted in-memory filesystem for native Git work directories and the
+SSH ownership record. It uses the private run directory and its usual
+cleanup when a memory filesystem is unavailable.
 The visible `--backend=copy` tree and private backing for user writes may use
 ordinary filesystem storage.
 

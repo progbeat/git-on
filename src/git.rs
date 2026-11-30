@@ -1368,7 +1368,15 @@ fn recovery_removes_external_native_scratch() {
     use crate::recovery::{cleanup_native_files, is_memory_fs, run_lock};
     use std::os::unix::fs::PermissionsExt;
 
-    if !is_memory_fs(Path::new("/dev/shm")) || tempfile::tempdir_in("/dev/shm").is_err() {
+    let memory = Path::new("/dev/shm");
+    let can_prepare_scratch = || -> std::io::Result<()> {
+        let git = tempfile::tempdir_in(memory)?;
+        let scratch = tempfile::tempdir_in(git.path())?;
+        std::fs::write(scratch.path().join("data"), b"scratch")?;
+        let _ssh = tempfile::tempdir_in(memory)?;
+        Ok(())
+    };
+    if !is_memory_fs(memory) || can_prepare_scratch().is_err() {
         return;
     }
     let run = tempfile::Builder::new()
@@ -1398,23 +1406,21 @@ fn recovery_removes_external_native_scratch() {
     .unwrap();
     assert!(is_memory_fs(&ssh));
     assert_ne!(path.parent(), Some(ssh.as_path()));
-    for error in [libc::ENOSPC, libc::EDQUOT] {
-        let fallback = crate::recovery::with_temporary_files(
-            run.path(),
-            crate::recovery::Scratch::Git,
-            |parent| {
-                if parent == path.parent().unwrap() {
-                    return Err(std::io::Error::from_raw_os_error(error).into());
-                }
-                let directory = native_scratch(parent, "scratch-")?;
-                std::fs::write(directory.path().join("data"), b"regular temp directory")?;
-                Ok(directory)
-            },
-        )
-        .unwrap();
-        assert!(fallback.path().starts_with(run.path()));
-    }
+    let fallbacks = [libc::ENOSPC, libc::EDQUOT, libc::ENAMETOOLONG, libc::ELOOP].map(|error| {
+        crate::recovery::with_temporary_files(run.path(), crate::recovery::Scratch::Git, |parent| {
+            if parent == path.parent().unwrap() {
+                return Err(std::io::Error::from_raw_os_error(error).into());
+            }
+            let directory = native_scratch(parent, "scratch-")?;
+            std::fs::write(directory.path().join("data"), b"regular temp directory")?;
+            Ok(directory)
+        })
+        .map(|fallback| fallback.path().starts_with(run.path()))
+    });
     cleanup_native_files(run.path(), &id).unwrap();
+    for fallback in fallbacks {
+        assert!(fallback.unwrap());
+    }
     assert!(!path.exists());
     assert!(!ssh.exists());
     cleanup_native_files(run.path(), &id).unwrap();

@@ -34,8 +34,8 @@ Mounted HTTPS reads inflate entries directly from libcurl's receive buffer.
 A worker takes ownership of each entry, resolves deltas, and publishes objects
 as soon as they are verified and available for reading. Other streams can
 advance during delta resolution or a spill. libcurl retains the input when
-pending entry buffers reach the receive budget. Git-on resumes from the last
-decoded entry. Retained delta bases can keep their original compressed bytes
+pending entry buffers reach the receive budget. Git-on resumes from its last
+input position. Retained delta bases can keep their original compressed bytes
 past the lifetime of the libcurl callback.
 
 ## Metadata and source decoding
@@ -65,11 +65,12 @@ recent read descriptor. Git-on decodes incoming Git packs from HTTPS and OpenSSH
 streams, keeping active decoder state in memory. Empty lock and group
 ownership entries identify the runtime directories. Links in the private run
 locate external Git scratch and SSH ownership records for `--cleanup`.
+An empty entry marks SSH master startup so a live endpoint remains available
+for retry when its ownership record cannot be read.
 
 Native index revision resolution, private repositories for remote signature
-verification, and SSH recovery use the run directory when it is already on a
-memory filesystem. Otherwise
-Git-on tries an existing writable tmpfs or ramfs at `XDG_RUNTIME_DIR`,
+verification, and SSH recovery try an existing writable tmpfs or ramfs
+at `XDG_RUNTIME_DIR`,
 `/dev/shm`, `/shm` or `/tmpfs`. It uses the private run directory if none is
 usable for helper-file preparation. Native `git verify-commit` and
 `git verify-tag` keep their inherited `TMPDIR` for detached signatures and

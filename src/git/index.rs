@@ -48,7 +48,8 @@ fn resolve_in(
     let separate_index = index_location != git_dir;
     let private_index = scratch.path().join("index");
     let effective_index = if separate_index {
-        symlink(index, &private_index)?;
+        link_alternate_index(index, &private_index)
+            .context("prepare alternate index in native scratch")?;
         private_index.as_path()
     } else {
         index
@@ -106,6 +107,27 @@ fn resolve_in(
     );
     Oid::from_str(std::str::from_utf8(&output.stdout)?.trim())
         .context("resolve exact SHA-1 revision (SHA-256 repositories unsupported)")
+}
+
+fn link_alternate_index(index: &Path, link: &Path) -> std::io::Result<()> {
+    symlink(index, link)?;
+    // Some filesystems allow creating the link while refusing to follow it.
+    // Keep ELOOP available to scratch selection before starting native Git.
+    match link.try_exists() {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alternate_index_reports_an_unfollowable_symlink_to_scratch_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    symlink(&source, &source).unwrap();
+    let link = directory.path().join("index");
+    let error = link_alternate_index(&source, &link).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
 }
 
 fn missing_base(stderr: &[u8], scratch: &Path) -> Option<String> {

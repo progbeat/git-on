@@ -159,13 +159,13 @@ fn scratch_io_failed(error: &anyhow::Error) -> bool {
         )
     }
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| unavailable(error.kind()))
-            || cause
-                .downcast_ref::<serde_json::Error>()
-                .and_then(serde_json::Error::io_error_kind)
-                .is_some_and(unavailable)
+        cause.downcast_ref::<io::Error>().is_some_and(|error| {
+            unavailable(error.kind())
+                || matches!(error.raw_os_error(), Some(libc::ENAMETOOLONG | libc::ELOOP))
+        }) || cause
+            .downcast_ref::<serde_json::Error>()
+            .and_then(serde_json::Error::io_error_kind)
+            .is_some_and(unavailable)
             || cause
                 .downcast_ref::<git2::Error>()
                 .is_some_and(|error| error.class() == git2::ErrorClass::Os)
@@ -178,25 +178,13 @@ fn temporary_files_in<'a, T>(
     candidates: impl Iterator<Item = &'a Path>,
     prepare: impl Fn(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let run_error = if available_memory_fs(run) {
-        match prepare(run) {
-            Err(error) if scratch_io_failed(&error) => Some(error),
-            result => return result,
-        }
-    } else {
-        None
-    };
-    let fallback = || match run_error {
-        Some(error) => Err(error),
-        None => prepare(run),
-    };
     let Some((_, id)) = find_run_lock(run)? else {
-        return fallback();
+        return prepare(run);
     };
     if let Some(existing) = external_files(run, kind, &id)? {
         // Keep any helper data already registered for stale-run recovery.
         return match prepare(&existing) {
-            Err(error) if scratch_io_failed(&error) => fallback(),
+            Err(error) if scratch_io_failed(&error) => prepare(run),
             result => result,
         };
     }
@@ -233,7 +221,7 @@ fn temporary_files_in<'a, T>(
             result => return result,
         }
     }
-    fallback()
+    prepare(run)
 }
 
 pub(crate) fn recovery_files(run: &Path) -> io::Result<PathBuf> {
@@ -247,10 +235,6 @@ pub(crate) fn recovery_files(run: &Path) -> io::Result<PathBuf> {
         return Ok(run.to_path_buf());
     };
     Ok(external_files(run, Scratch::Ssh, &id)?.unwrap_or_else(|| run.to_path_buf()))
-}
-
-pub(crate) fn external_files_registered(run: &Path) -> bool {
-    Scratch::Ssh.marker(run).is_symlink()
 }
 
 pub fn cleanup_native_files(run: &Path, id: &str) -> anyhow::Result<()> {
@@ -316,8 +300,11 @@ fn an_unavailable_memory_filesystem_uses_the_private_run() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn a_memory_backed_run_can_use_another_scratch_directory() {
-    let parent = Path::new("/dev/shm");
+fn existing_shared_scratch_precedes_the_run_directory() {
+    let Ok(parent) = fs::canonicalize("/dev/shm") else {
+        return;
+    };
+    let parent = parent.as_path();
     if !is_memory_fs(parent) {
         return;
     }
@@ -332,13 +319,15 @@ fn a_memory_backed_run_can_use_another_scratch_directory() {
         [parent].into_iter(),
         |directory| {
             if directory == run.path() {
-                return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+                // A tmpfs can allow creating the index symlink while disallowing
+                // following it. Keep the existing candidate before this run.
+                return Err(io::Error::from_raw_os_error(libc::ELOOP).into());
             }
             Ok(directory.to_path_buf())
         },
     )
     .unwrap();
+    cleanup_native_files(run.path(), &id).unwrap();
     assert_eq!(chosen.parent(), Some(parent));
     assert_ne!(chosen, run.path());
-    cleanup_native_files(run.path(), &id).unwrap();
 }

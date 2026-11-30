@@ -23,6 +23,7 @@ use std::{
 const SSH_CONTROL_OWNER_FILE: &str = "ssh-control-owner";
 const SSH_CONTROL_SOCKET: &str = "ssh-control";
 const SHORT_SSH_CONTROL_SOCKET: &str = "ssh";
+const SSH_MASTER_MARKER: &str = ".ssh-master";
 const SSH_STANDBY_DELAY: Duration = Duration::from_millis(250);
 const SSH_STANDBY_CHANNELS: usize = 2;
 
@@ -787,6 +788,14 @@ impl Remote {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "/bin/false")
             .env("SSH_ASKPASS", "/bin/false");
+        // Identify runs that started a master even if its ownership record or
+        // the link to external scratch is unavailable during recovery.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.run.join(SSH_MASTER_MARKER))
+            .context("register SSH master startup")?;
         let mut candidates = vec![transport::StartingSession::spawn_foreground(command)?];
         let mut connection = None;
         let session = (|| -> Result<_> {
@@ -1144,14 +1153,22 @@ impl Drop for Remote {
 pub fn stop_connection(socket: &Path) -> Result<()> {
     let run = socket.parent().unwrap();
     let directory = crate::recovery::recovery_files(run)?;
-    let mut record = directory.join(SSH_CONTROL_OWNER_FILE);
-    if directory != run
-        && matches!(fs::symlink_metadata(&record), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    {
-        record = run.join(SSH_CONTROL_OWNER_FILE);
-    }
-    if !fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.file_type().is_file()) {
-        if crate::recovery::external_files_registered(run) {
+    let open_record = |directory: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory.join(SSH_CONTROL_OWNER_FILE))
+    };
+    let file = match open_record(&directory) {
+        Err(error) if directory != run && error.kind() == std::io::ErrorKind::NotFound => {
+            open_record(run)
+        }
+        result => result,
+    };
+    let Some((identity, value)) = file.ok().and_then(read_socket_record) else {
+        if fs::symlink_metadata(run.join(SSH_MASTER_MARKER))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+        {
             let short = run.join(SHORT_SSH_CONTROL_SOCKET);
             for path in [socket, &short] {
                 if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
@@ -1162,28 +1179,6 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
             }
         }
         return Ok(());
-    }
-    let Some(value) = File::open(record)
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
-    else {
-        return Ok(());
-    };
-    let Some((device, inode)) = value
-        .get("device")
-        .and_then(|x| x.as_u64())
-        .zip(value.get("inode").and_then(|x| x.as_u64()))
-    else {
-        return Ok(());
-    };
-    if value.get("format").and_then(|x| x.as_str()) != Some("git-on-ssh-control-v1") {
-        return Ok(());
-    }
-    let identity = SocketOwner {
-        format: "git-on-ssh-control-v1".into(),
-        device,
-        inode,
-        client: None,
     };
     let alternate;
     let socket = if owned_socket(socket, &identity) {
@@ -1202,6 +1197,23 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     let owner = serde_json::from_value::<SocketOwner>(value)
         .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
     stop_owned_connection(socket, &owner)
+}
+fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_reader(file).ok()?;
+    let format = value.get("format")?.as_str()?;
+    if format != "git-on-ssh-control-v1" {
+        return None;
+    }
+    let identity = SocketOwner {
+        format: format.to_owned(),
+        device: value.get("device")?.as_u64()?,
+        inode: value.get("inode")?.as_u64()?,
+        client: None,
+    };
+    Some((identity, value))
 }
 fn owned_socket(socket: &Path, owner: &SocketOwner) -> bool {
     // Type alone is insufficient: a socket may be hardlinked or replaced after

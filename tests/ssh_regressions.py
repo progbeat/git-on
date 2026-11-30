@@ -779,19 +779,24 @@ class SshRegressionTests(unittest.TestCase):
         url = f.ssh()
         user_host, port_and_path = url.removeprefix('ssh://').split(':', 1)
         port = port_and_path.split('/', 1)[0]
-        for owner_mode in ('replaced', 'missing', 'malformed'):
-            with self.subTest(owner_mode=owner_mode):
-                unrelated = f.root / ('unrelated-master-' + owner_mode)
-                remote.run(shlex.split(f.env['GIT_SSH_COMMAND']) + [
-                    '-p', port, '-M', '-S', str(unrelated), '-o', 'ControlPersist=yes', '-fN', user_host], env=f.env)
-                self.addCleanup(lambda path=unrelated: subprocess.run(
-                    ['ssh', '-F', '/dev/null', '-S', str(path), '-O', 'exit', 'unused'],
-                    capture_output=True, timeout=5))
-                stale = f.root / ('git-on-stale-' + owner_mode)
+        unrelated = f.root / 'unrelated-master'
+        remote.run(shlex.split(f.env['GIT_SSH_COMMAND']) + [
+            '-p', port, '-M', '-S', str(unrelated), '-o', 'ControlPersist=yes', '-fN', user_host], env=f.env)
+        self.addCleanup(lambda: subprocess.run(
+            ['ssh', '-F', '/dev/null', '-S', str(unrelated), '-O', 'exit', 'unused'],
+            capture_output=True, timeout=5))
+        for owner_mode, legacy in (('replaced', True), ('missing', True),
+                                   ('malformed', True), ('missing', False)):
+            with self.subTest(owner_mode=owner_mode, legacy=legacy):
+                name = owner_mode if legacy else 'current'
+                stale = f.root / ('git-on-stale-' + name)
                 stale.mkdir(mode=0o700)
-                (stale / '.lock').touch()
-                (stale / '.state').write_text(json.dumps(dict(
-                    format='git-on-temp-v1', id=str(uuid.uuid4()))))
+                run_id = str(uuid.uuid4())
+                if legacy:
+                    (stale / '.lock').touch()
+                    (stale / '.state').write_text(json.dumps(dict(format='git-on-temp-v1', id=run_id)))
+                else:
+                    (stale / ('.git-on-lock-' + run_id)).touch(mode=0o600, exist_ok=False)
                 target = stale / 'ssh-control'
                 if owner_mode == 'replaced':
                     with socket.socket(socket.AF_UNIX) as original:

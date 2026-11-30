@@ -979,15 +979,6 @@ class RemoteTests(unittest.TestCase):
                 self.assertFalse(any(x['wants'] for x in f.requests[requests:]),'unsupported selector fetched objects')
     def test_ssh_signatures_over_https_ignore_replace_refs_and_reject_unsigned_objects(self):
         f=self.f; signed,allowed=self.signing(); url=f.https(); self.addCleanup(f.server.shutdown)
-        programs = f.root / 'verification-profile'
-        programs.mkdir()
-        ssh_keygen = programs / 'ssh-keygen'
-        ssh_keygen.write_text(
-            '#!/bin/sh\n'
-            f'[ "$TMPDIR" = {shlex.quote(str(f.root))} ] || exit 87\n'
-            f'exec {shlex.quote(shutil.which("ssh-keygen"))} "$@"\n')
-        ssh_keygen.chmod(0o700)
-        f.env['PATH'] = str(programs) + os.pathsep + f.env['PATH']
         replacement_tree=f.git('mktree',data=f'100644 blob {f.other}\tfile\n'.encode())
         replacement=f.git('commit-tree',replacement_tree,data=b'different replacement\n')
         f.git('update-ref','refs/replace/'+signed,replacement)
@@ -1308,6 +1299,7 @@ class RemoteTests(unittest.TestCase):
 import os, subprocess, sys
 args = sys.argv[1:]
 if 'verify-tag' in args:
+    assert os.environ.get("TMPDIR") == {f.env["TMPDIR"]!r}
     status = subprocess.call([{native!r}, *args])
     if status != 0:
         sys.exit(status)
@@ -2612,6 +2604,18 @@ print('delta payload verified')
             process.communicate(timeout=10)
             if directory.exists(): subprocess.run([str(OPTIONS.binary.resolve()),'--cleanup',str(directory)],capture_output=True,timeout=20)
         self.addCleanup(cleanup)
+        shm = Path('/dev/shm')
+        if shm.is_dir():
+            run_fs, shm_fs = run(['stat', '-f', '-c', '%T', directory, shm]).splitlines()
+            memory_filesystems = (b'tmpfs', b'ramfs')
+            if run_fs not in memory_filesystems and shm_fs in memory_filesystems:
+                try:
+                    with tempfile.TemporaryDirectory(dir=shm) as probe:
+                        (Path(probe) / 'owner').write_bytes(b'probe')
+                except OSError:
+                    pass  # The fixture also runs on hosts that need the disk fallback.
+                else:
+                    self.assertTrue(scratch.is_dir(), 'available tmpfs was ignored for SSH recovery')
         active=subprocess.run([str(OPTIONS.binary.resolve()),'--cleanup',str(directory)],capture_output=True,timeout=10)
         self.assertNotEqual(active.returncode,0); self.assertTrue((directory/'backing').exists())
         lock = run_lock(directory)
@@ -2648,18 +2652,33 @@ print('delta payload verified')
               run_retained=True,locks_released=True)),flush=True)
         os.killpg(state['pid'],signal.SIGKILL); process.communicate(timeout=10)
         if scratch.is_dir():
-            owned = scratch.resolve()
-            unavailable = owned.with_name(owned.name + '-hidden')
-            owned.rename(unavailable)
-            try:
+            def assert_run_retained():
                 unavailable_result = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
                                                     capture_output=True, timeout=20)
                 self.assertNotEqual(unavailable_result.returncode, 0)
                 self.assertIn(b'SSH ownership record is unavailable', unavailable_result.stderr)
                 self.assertFalse(select.select([master_fd], [], [], 0)[0])
                 self.assertTrue(directory.exists())
+
+            owned = scratch.resolve()
+            for path in (owned, scratch):
+                unavailable = path.with_name(path.name + '-hidden')
+                path.rename(unavailable)
+                try:
+                    assert_run_retained()
+                finally:
+                    if unavailable.exists():
+                        unavailable.rename(path)
+                    elif path == scratch and not directory.exists():
+                        shutil.rmtree(owned)
+
+            record = owner.read_bytes()
+            owner.write_bytes(b'{')
+            try:
+                assert_run_retained()
             finally:
-                unavailable.rename(owned)
+                if owner.is_file():
+                    owner.write_bytes(record)
 
             nested_ready = f.root / 'nested-scratch-mount'
             nested_code = ("import os,signal,sys; from pathlib import Path; "

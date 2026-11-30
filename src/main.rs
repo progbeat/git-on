@@ -17,7 +17,6 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Write,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         io::AsRawFd,
@@ -603,7 +602,7 @@ fn supervise(
 }
 #[cfg(feature = "test-metrics")]
 fn report_metrics(snapshot: &Snapshot, backend: Option<&str>) -> Result<()> {
-    use std::os::fd::FromRawFd;
+    use std::{io::Write, os::fd::FromRawFd};
     if let Some(fd) = env::var_os("GIT_ON_TEST_METRICS_FD") {
         let fd: i32 = fd.to_str().context("invalid metrics fd")?.parse()?;
         if fd < 3 {
