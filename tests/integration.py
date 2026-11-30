@@ -257,15 +257,29 @@ class CliTests(RepositoryTest):
 
     def test_file_limit_during_run_setup_reports_error_and_cleans_up(self):
         try:
-            result = subprocess.run([str(BINARY), 'HEAD', '--', 'true'],
+            result = subprocess.run([str(BINARY), 'HEAD', '--backend=copy', '--write-policy=all',
+                                     '--', 'true'],
                                     cwd=self.repo, env=self.environment(), capture_output=True,
-                                    preexec_fn=lambda: file_size_limits(0), timeout=30)
+                                    preexec_fn=lambda: file_size_limits(0, signal.SIG_IGN), timeout=30)
             self.assertEqual(result.returncode, 125, result.stderr.decode(errors='replace'))
             self.assertIn(b'File too large', result.stderr)
             self.assert_no_runtime_files()
         finally:
             for run in run_directories(self.system_tmp):
                 self.cleanup_run(run)
+
+    def test_runner_inherits_default_file_limit_signal(self):
+        self.put("large", "x" * 8192)
+        git(self.repo, "add", "large")
+        git(self.repo, "commit", "--quiet", "-m", "materialized file exceeds test limit")
+        result = subprocess.run([str(BINARY), 'HEAD', '--backend=copy', '--write-policy=all',
+                                 '--', 'true'],
+                                cwd=self.repo, env=self.environment(), capture_output=True,
+                                preexec_fn=lambda: file_size_limits(4096), timeout=30)
+        self.assertEqual(result.returncode, -signal.SIGXFSZ, result.stderr)
+        run, = run_directories(self.system_tmp)
+        self.assert_success(self.cleanup_run(run))
+        self.assert_no_runtime_files()
 
     def test_child_inherits_default_or_ignored_file_limit_signal(self):
         for action, expected in ((signal.SIG_DFL, -signal.SIGXFSZ), (signal.SIG_IGN, 0)):
@@ -1303,7 +1317,7 @@ assert not Path('out/final-hard').exists()
             for run in run_directories(self.system_tmp):
                 self.assert_success(self.cleanup_run(run))
 
-    def test_raw_file_limit_with_default_signal_cleans_mount(self):
+    def test_raw_spill_error_cleans_mount(self):
         for index in range(9):
             (self.repo / f'large-{index}').write_bytes(bytes([index]) * (256 * 1024))
         git(self.repo, 'add', '.')
@@ -1323,7 +1337,7 @@ raise AssertionError('eviction did not reach the file limit')
         try:
             result = subprocess.run([str(BINARY), 'HEAD', '--write-policy=none', '--', sys.executable, '-c', code],
                                     cwd=self.repo, env=self.environment(), capture_output=True, timeout=30,
-                                    preexec_fn=lambda: file_size_limits(128 * 1024))
+                                    preexec_fn=lambda: file_size_limits(128 * 1024, signal.SIG_IGN))
             self.assertEqual(result.returncode, 23, result.stderr.decode(errors='replace'))
             self.assertEqual(result.stdout, b'handled raw file limit\n')
             self.assert_no_runtime_files()
@@ -1446,7 +1460,11 @@ os.ftruncate(fd,65537);os.ftruncate(fd,65570)
 assert os.pread(fd,40,65532)==b'xxabc'+b'\0'*33
 os.close(fd)
 ''']
-        result,_=self.invoke_argv(['HEAD','--write-policy=all','--',*command])
+        result = subprocess.run(
+            [str(BINARY), *MOUNT_ARGS, 'HEAD', '--write-policy=all', '--', *command],
+            cwd=self.repo, env=self.environment(), capture_output=True, timeout=60,
+            preexec_fn=lambda: file_size_limits(action=signal.SIG_IGN),
+        )
         self.assert_success(result);self.assert_no_runtime_files()
 
     @fuse_only
