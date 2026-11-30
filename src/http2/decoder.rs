@@ -104,7 +104,7 @@ impl Decoder {
             .pack
             .as_mut()
             .unwrap()
-            .write_http_chunk(&bytes[skipped..])?;
+            .write_http_chunk(bytes, skipped)?;
         if skipped + consumed < bytes.len() {
             self.replay = skipped + consumed;
             self.paused = true;
@@ -196,61 +196,87 @@ fn deferred_delta_reads_the_verified_spilled_base() {
 }
 
 #[cfg(test)]
-#[test]
-fn a_large_entry_pauses_its_stream_while_publication_waits() {
-    use sha1_checked::{Digest, Sha1};
-    use std::{io::Write, time::Duration};
+struct TwoPackedBlobs {
+    wire: Vec<u8>,
+    large_oid: git2::Oid,
+    large_encoding: std::ops::Range<usize>,
+    small_oid: git2::Oid,
+    small_encoding: std::ops::Range<usize>,
+}
 
-    let blob = vec![b'a'; 2 * 1024 * 1024];
-    let oid = git2::Oid::hash_object(git2::ObjectType::Blob, &blob).unwrap();
-    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\xb0\x80\x80\x08".to_vec();
-    let mut zlib = flate2::write::ZlibEncoder::new(&mut pack, flate2::Compression::fast());
+#[cfg(test)]
+fn two_packed_blobs() -> TwoPackedBlobs {
+    use sha1_checked::{Digest, Sha1};
+    use std::io::Write;
+
+    let blob = vec![b'a'; 1536 * 1024];
+    let large_oid = git2::Oid::hash_object(git2::ObjectType::Blob, &blob).unwrap();
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02\xb0\x80\x80\x06".to_vec();
+    let large_start = pack.len();
+    let mut zlib = flate2::write::ZlibEncoder::new(&mut pack, flate2::Compression::best());
     zlib.write_all(&blob).unwrap();
     zlib.finish().unwrap();
-    let boundary = pack.len() - 128;
-    // An unrequested base with its own recognizable wire encoding.
-    let extra = b"wire";
-    let extra_oid = git2::Oid::hash_object(git2::ObjectType::Blob, extra).unwrap();
+    let large_encoding = large_start..pack.len();
+    let small = b"wire";
+    let small_oid = git2::Oid::hash_object(git2::ObjectType::Blob, small).unwrap();
     pack.push(0x34);
-    let encoding = pack.len();
+    let small_start = pack.len();
     let mut zlib = flate2::write::ZlibEncoder::new(&mut pack, flate2::Compression::none());
-    zlib.write_all(extra).unwrap();
+    zlib.write_all(small).unwrap();
     zlib.finish().unwrap();
-    let encoding = encoding..pack.len();
+    let small_encoding = small_start..pack.len();
     let checksum = Sha1::digest(&pack);
     pack.extend_from_slice(&checksum);
     let mut wire = format!("000dpackfile\n{:04x}\x01", pack.len() + 5).into_bytes();
-    let boundary = wire.len() + boundary;
-    let encoding = wire.len() + encoding.start..wire.len() + encoding.end;
+    let offset = wire.len();
     wire.extend(pack);
     wire.extend_from_slice(b"0000");
+    assert!(wire.len() <= 16 * 1024);
+    TwoPackedBlobs {
+        wire,
+        large_oid,
+        large_encoding: offset + large_encoding.start..offset + large_encoding.end,
+        small_oid,
+        small_encoding: offset + small_encoding.start..offset + small_encoding.end,
+    }
+}
 
+#[cfg(test)]
+#[test]
+fn a_large_entry_pauses_its_stream_while_publication_waits() {
+    use std::{io::Read, time::Duration};
+
+    let TwoPackedBlobs {
+        wire,
+        large_oid,
+        large_encoding,
+        small_oid,
+        small_encoding,
+    } = two_packed_blobs();
     let (started, ready) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let response = pack_stream::Response::new(
-        vec![oid],
+        vec![large_oid],
         Box::new(move |_| {
             started.send(())?;
             resume.recv_timeout(Duration::from_secs(5))?;
             Ok(())
         }),
     );
-    use std::io::Read;
     let (mut signal, wake) = UnixStream::pair().unwrap();
     signal
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut decoder = Decoder::new(response, Arc::default(), Arc::new(wake)).unwrap();
-    assert!(decoder.push(&wire[..boundary]).unwrap());
-    let rest = &wire[boundary..];
+    assert!(!decoder.push(&wire).unwrap());
     assert!(
-        !decoder.push(rest).unwrap(),
-        "large inflation held the dispatcher"
+        decoder.replay < large_encoding.end,
+        "the dispatcher inflated the whole large blob before yielding"
     );
     assert!(matches!(ready.try_recv(), Err(TryRecvError::Empty)));
     signal.read_exact(&mut [0]).unwrap();
     assert!(decoder.resume());
-    let paused = !decoder.push(rest).unwrap();
+    let paused = !decoder.push(&wire).unwrap();
     let ready = ready.recv_timeout(Duration::from_secs(5));
     let _ = release.send(());
     ready.unwrap();
@@ -259,18 +285,54 @@ fn a_large_entry_pauses_its_stream_while_publication_waits() {
         "another entry could be decoded while publication waits"
     );
     let prefix = decoder.replay;
-    assert!(prefix > 0 && prefix < rest.len());
+    assert_eq!(prefix, large_encoding.end);
     signal.read_exact(&mut [0]).unwrap();
     assert!(decoder.resume());
-    assert!(decoder.push(&rest[..prefix / 2]).unwrap());
-    assert!(decoder.push(&rest[prefix / 2..]).unwrap());
+    assert!(decoder.push(&wire[..prefix / 2]).unwrap());
+    assert!(decoder.push(&wire[prefix / 2..]).unwrap());
     decoder.close(true);
     decoder.worker.take().unwrap().join().unwrap();
     let received = decoder.result().unwrap().unwrap();
-    let pack_stream::PackedObject::Blob { zlib, .. } = &received.objects[&extra_oid] else {
+    let pack_stream::PackedObject::Blob { zlib, .. } = &received.objects[&small_oid] else {
         panic!("expected the retained compressed base");
     };
-    assert_eq!(&wire[encoding], zlib.as_slice());
+    assert_eq!(&wire[small_encoding], zlib.as_slice());
+}
+
+#[cfg(test)]
+#[test]
+fn replay_preserves_the_wire_encoding_for_a_large_unrequested_base() {
+    use std::{io::Read, time::Duration};
+
+    let fixture = two_packed_blobs();
+    let (mut signal, wake) = UnixStream::pair().unwrap();
+    signal
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let response = pack_stream::Response::new(vec![fixture.small_oid], Box::new(|_| Ok(())));
+    let mut decoder = Decoder::new(response, Arc::default(), Arc::new(wake)).unwrap();
+    assert!(!decoder.push(&fixture.wire).unwrap());
+    assert!(
+        fixture.large_encoding.start < decoder.replay
+            && decoder.replay < fixture.large_encoding.end,
+        "the first callback must yield inside the large blob's compressed bytes"
+    );
+    while decoder.is_paused() {
+        while !decoder.resume() {
+            signal.read_exact(&mut [0]).unwrap();
+        }
+        decoder.push(&fixture.wire).unwrap();
+    }
+    decoder.close(true);
+    decoder.worker.take().unwrap().join().unwrap();
+    let received = decoder.result().unwrap().unwrap();
+    let pack_stream::PackedObject::Blob { zlib, .. } = &received.objects[&fixture.large_oid] else {
+        panic!("expected the retained compressed base");
+    };
+    assert!(
+        &fixture.wire[fixture.large_encoding] == zlib.as_slice(),
+        "the resumed decoder recompressed a base whose wire bytes were still available"
+    );
 }
 
 #[cfg(test)]

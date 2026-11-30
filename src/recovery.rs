@@ -156,6 +156,7 @@ fn scratch_io_failed(error: &anyhow::Error) -> bool {
                 | io::ErrorKind::QuotaExceeded
                 | io::ErrorKind::PermissionDenied
                 | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::Unsupported
         )
     }
     error.chain().any(|cause| {

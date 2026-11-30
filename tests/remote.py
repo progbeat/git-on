@@ -2651,15 +2651,24 @@ print('delta payload verified')
               mount_errno=errno.ENOTCONN,child_alive=True,ssh_master_alive=True,
               run_retained=True,locks_released=True)),flush=True)
         os.killpg(state['pid'],signal.SIGKILL); process.communicate(timeout=10)
-        if scratch.is_dir():
-            def assert_run_retained():
-                unavailable_result = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
-                                                    capture_output=True, timeout=20)
-                self.assertNotEqual(unavailable_result.returncode, 0)
-                self.assertIn(b'SSH ownership record is unavailable', unavailable_result.stderr)
-                self.assertFalse(select.select([master_fd], [], [], 0)[0])
-                self.assertTrue(directory.exists())
 
+        def assert_run_retained():
+            unavailable_result = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
+                                                capture_output=True, timeout=20)
+            self.assertNotEqual(unavailable_result.returncode, 0)
+            self.assertIn(b'SSH ownership record is unavailable', unavailable_result.stderr)
+            self.assertFalse(select.select([master_fd], [], [], 0)[0])
+            self.assertTrue(directory.exists())
+
+        record = owner.read_bytes()
+        owner.write_bytes(b'{')
+        try:
+            assert_run_retained()
+        finally:
+            if owner.is_file():
+                owner.write_bytes(record)
+
+        if scratch.is_dir():
             owned = scratch.resolve()
             for path in (owned, scratch):
                 unavailable = path.with_name(path.name + '-hidden')
@@ -2671,14 +2680,6 @@ print('delta payload verified')
                         unavailable.rename(path)
                     elif path == scratch and not directory.exists():
                         shutil.rmtree(owned)
-
-            record = owner.read_bytes()
-            owner.write_bytes(b'{')
-            try:
-                assert_run_retained()
-            finally:
-                if owner.is_file():
-                    owner.write_bytes(record)
 
             nested_ready = f.root / 'nested-scratch-mount'
             nested_code = ("import os,signal,sys; from pathlib import Path; "

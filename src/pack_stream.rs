@@ -251,8 +251,18 @@ impl Response {
 
     /// Leave bytes after the response in the caller's buffer. Native helpers
     /// have a separate response-end marker. Direct SSH uses this same framer.
-    fn feed(&mut self, mut input: &[u8]) -> Result<usize> {
+    fn feed(&mut self, buffer: &[u8], replayed: usize) -> Result<usize> {
+        let mut input = &buffer[replayed..];
         let len = input.len();
+        // Only the prefix of the current payload is contiguous with its new
+        // bytes. Reuse it for the compressed encoding without parsing it again.
+        let mut payload_replay = if replayed != 0 && self.remaining != 0 && self.channel == Some(1)
+        {
+            let length = crate::transport::packet_length(&self.header)?;
+            replayed.min(length - 5 - self.remaining)
+        } else {
+            0
+        };
         while !input.is_empty() && !self.done() {
             object::check_transfer()?;
             if self.remaining == 0 {
@@ -298,7 +308,11 @@ impl Response {
                 };
                 match channel {
                     1 if !payload.is_empty() => {
-                        let (consumed, wait) = self.pack.write(payload)?;
+                        let earlier = std::mem::take(&mut payload_replay);
+                        let start = buffer.len() - input.len() + count - payload.len();
+                        let (consumed, wait) = self
+                            .pack
+                            .write(&buffer[start - earlier..start + payload.len()], earlier)?;
                         if consumed != 0 {
                             self.mark_input_progress();
                         }
@@ -355,7 +369,7 @@ impl Response {
         while !self.done() {
             let bytes = input.fill_buf()?;
             ensure!(!bytes.is_empty(), "truncated Git fetch response");
-            let consumed = self.feed(bytes)?;
+            let consumed = self.feed(bytes, 0)?;
             input.consume(consumed);
         }
         self.pack.finish()
@@ -363,31 +377,29 @@ impl Response {
 
     pub(crate) fn write_http(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
-            self.write_http_chunk(bytes)? == bytes.len(),
+            self.write_http_chunk(bytes, 0)? == bytes.len(),
             "unexpected deferred Git pack"
         );
         Ok(())
     }
 
-    pub(crate) fn write_http_chunk(&mut self, bytes: &[u8]) -> Result<usize> {
-        // Bound synchronous replay to a receive buffer beyond the slice.
-        // Keep processing each borrowed buffer directly so its complete
-        // compressed entries remain available for delta retention.
+    pub(crate) fn write_http_chunk(&mut self, bytes: &[u8], replayed: usize) -> Result<usize> {
+        // Wait for a new dispatcher slice before accepting any more input.
         if self.pack.inflate_left == Some(0) {
             return Ok(0);
         }
-        let consumed = self.feed(bytes)?;
+        let consumed = self.feed(bytes, replayed)?;
         if !self.done() {
             return Ok(consumed);
         }
-        let end = &bytes[consumed..];
+        let end = &bytes[replayed + consumed..];
         ensure!(
             end.len() <= self.end.len() - self.end_len,
             "unexpected data after Git HTTP response"
         );
         self.end[self.end_len..self.end_len + end.len()].copy_from_slice(end);
         self.end_len += end.len();
-        Ok(bytes.len())
+        Ok(bytes.len() - replayed)
     }
 
     pub(crate) fn finish_http(self) -> Result<Received> {
@@ -452,11 +464,12 @@ struct Entry {
 }
 
 impl Pack {
-    fn write(&mut self, bytes: &[u8]) -> Result<(usize, bool)> {
+    fn write(&mut self, buffer: &[u8], replayed: usize) -> Result<(usize, bool)> {
+        let bytes = &buffer[replayed..];
         let mut pending = std::mem::take(&mut self.pending_input);
         let prefix = pending.len();
         let (consumed, pause) = if prefix == 0 {
-            let (consumed, pause) = self.inflate_entries(bytes)?;
+            let (consumed, pause) = self.inflate_entries(buffer, replayed)?;
             if !pause {
                 pending.try_reserve(bytes.len() - consumed)?;
                 pending.extend_from_slice(&bytes[consumed..]);
@@ -466,7 +479,7 @@ impl Pack {
             // Complete a header or trailer that straddles two buffers.
             pending.try_reserve(bytes.len())?;
             pending.extend_from_slice(bytes);
-            let (consumed, pause) = self.inflate_entries(&pending)?;
+            let (consumed, pause) = self.inflate_entries(&pending, 0)?;
             if pause {
                 pending.truncate(prefix);
             }
@@ -499,7 +512,8 @@ impl Pack {
         Ok((accepted, pause))
     }
 
-    fn inflate_entries(&mut self, input: &[u8]) -> Result<(usize, bool)> {
+    fn inflate_entries(&mut self, buffer: &[u8], replayed: usize) -> Result<(usize, bool)> {
+        let input = &buffer[replayed..];
         let mut position = 0;
         let count = match self.count {
             Some(count) => count,
@@ -518,6 +532,9 @@ impl Pack {
             }
         };
         while self.entries < count {
+            if self.inflate_left == Some(0) {
+                return Ok((position, true));
+            }
             object::check_transfer()?;
             if self.entry.is_none() {
                 let bytes = &input[position..];
@@ -552,7 +569,9 @@ impl Pack {
             let entry = self.entry.as_mut().expect("entry initialized");
             let old_size = entry.data.len();
             let old_input = entry.inflater.total_in();
-            let output_len = (entry.size - old_size).min(32768);
+            let output_len = (entry.size - old_size)
+                .min(32768)
+                .min(self.inflate_left.unwrap_or(32768));
             let mut overflow = [MaybeUninit::uninit()];
             let output = if output_len == 0 {
                 &mut overflow[..]
@@ -582,8 +601,8 @@ impl Pack {
                 self.entries += 1;
                 let original = entry
                     .compressed_start
-                    .checked_sub(self.consumed)
-                    .and_then(|start| input.get(start..position));
+                    .checked_sub(self.consumed - replayed)
+                    .and_then(|start| buffer.get(start..replayed + position));
                 let mut entry = entry.complete()?;
                 let original = if matches!(entry.body, EntryBody::Object(_)) {
                     original

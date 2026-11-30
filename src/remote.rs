@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SSH_CONTROL_OWNER_FILE: &str = "ssh-control-owner";
+pub const SSH_CONTROL_OWNER_FILE: &str = "ssh-control-owner";
 const SSH_CONTROL_SOCKET: &str = "ssh-control";
 const SHORT_SSH_CONTROL_SOCKET: &str = "ssh";
 const SSH_MASTER_MARKER: &str = ".ssh-master";
@@ -1073,7 +1073,15 @@ impl Remote {
             |directory| {
                 let mut pending = tempfile::NamedTempFile::new_in(directory)?;
                 serde_json::to_writer(&mut pending, owner)?;
-                fs::hard_link(pending.path(), directory.join(SSH_CONTROL_OWNER_FILE))?;
+                let path = directory.join(SSH_CONTROL_OWNER_FILE);
+                if let Err(failed) = pending.persist_noclobber(&path) {
+                    use std::io::ErrorKind::{PermissionDenied, Unsupported};
+                    if !matches!(failed.error.kind(), PermissionDenied | Unsupported) {
+                        return Err(failed.error.into());
+                    }
+                    // Some filesystems allow links but reject exclusive rename.
+                    fs::hard_link(failed.file.path(), path)?;
+                }
                 Ok(())
             },
         )

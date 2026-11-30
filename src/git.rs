@@ -1406,7 +1406,14 @@ fn recovery_removes_external_native_scratch() {
     .unwrap();
     assert!(is_memory_fs(&ssh));
     assert_ne!(path.parent(), Some(ssh.as_path()));
-    let fallbacks = [libc::ENOSPC, libc::EDQUOT, libc::ENAMETOOLONG, libc::ELOOP].map(|error| {
+    let fallbacks = [
+        libc::ENOSPC,
+        libc::EDQUOT,
+        libc::ENAMETOOLONG,
+        libc::ELOOP,
+        libc::EOPNOTSUPP,
+    ]
+    .map(|error| {
         crate::recovery::with_temporary_files(run.path(), crate::recovery::Scratch::Git, |parent| {
             if parent == path.parent().unwrap() {
                 return Err(std::io::Error::from_raw_os_error(error).into());

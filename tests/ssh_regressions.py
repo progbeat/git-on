@@ -56,6 +56,24 @@ class SshRegressionTests(unittest.TestCase):
         self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 1)
         self.assertEqual(list(f.root.glob('*/ssh-control')), [])
 
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
+    def test_ssh_owner_record_is_published_with_either_atomic_operation(self):
+        f = self.f
+        url = f.ssh()
+        # The probe uses the ordinary run directory. Trace just the probe so
+        # the real OpenSSH child can still publish its own control socket.
+        for unavailable in ('link,linkat', 'renameat2'):
+            with self.subTest(unavailable=unavailable):
+                result = subprocess.run(
+                    ['strace', '-e', f'inject={unavailable}:error=EOPNOTSUPP', '-e', f'trace={unavailable}',
+                     str(remote.OPTIONS.probe.resolve()), url, 'HEAD', '--metrics-only'],
+                    cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual([row['data'] for row in rows if 'data' in row], ['expected\n'])
+                self.assertEqual(list(f.root.glob('*/ssh-control')), [])
+
     def shutdown_selected_client_outside_path(self, selection, recovery):
         f = remote.Fixture()
         self.addCleanup(f.close)
