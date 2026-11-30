@@ -447,7 +447,12 @@ impl Git {
         }
         Ok(out.stdout)
     }
-    pub(crate) fn resolve(&self, revision: &OsStr, run_directory: &Path) -> Result<Oid> {
+    pub(crate) fn resolve(
+        &self,
+        revision: &OsStr,
+        run_directory: &Path,
+        run_id: Option<&str>,
+    ) -> Result<Oid> {
         if self.config.iter().any(|(key, value)| {
             let key = key.as_bytes();
             key == b"extensions.partialclone"
@@ -468,7 +473,7 @@ impl Git {
             );
         }
         if index::selects_from_index(revision) {
-            return index::resolve(self, revision, run_directory);
+            return index::resolve(self, revision, run_directory, run_id);
         }
         let out = self.output(
             None,
@@ -521,6 +526,16 @@ impl Git {
         kind: ObjectType,
         remote: Option<(&git2::Repository, &Path)>,
     ) -> Result<()> {
+        self.verify_with_run(oid, kind, remote, None)
+    }
+
+    pub(crate) fn verify_with_run(
+        &self,
+        oid: Oid,
+        kind: ObjectType,
+        remote: Option<(&git2::Repository, &Path)>,
+        run_id: Option<&str>,
+    ) -> Result<()> {
         let operation = match kind {
             ObjectType::Commit => "verify-commit",
             ObjectType::Tag => "verify-tag",
@@ -532,6 +547,7 @@ impl Git {
             let object = objects.read(oid)?;
             Some(crate::recovery::with_temporary_files(
                 run,
+                run_id,
                 crate::recovery::Scratch::Git,
                 |parent| {
                     let directory = native_scratch(parent, "git-on-signature-")?;
@@ -1381,15 +1397,13 @@ fn recovery_removes_external_native_scratch() {
     }
     let run = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
+        .tempdir()
         .unwrap();
-    if is_memory_fs(run.path()) {
-        return;
-    }
     let id = uuid::Uuid::new_v4().to_string();
     std::fs::File::create(run_lock(run.path(), &id)).unwrap();
     let scratch = crate::recovery::with_temporary_files(
         run.path(),
+        Some(&id),
         crate::recovery::Scratch::Git,
         |parent| Ok(native_scratch(parent, "scratch-")?),
     )
@@ -1400,6 +1414,7 @@ fn recovery_removes_external_native_scratch() {
     std::fs::write(path.join("data"), b"native Git temporary bytes").unwrap();
     let ssh = crate::recovery::with_temporary_files(
         run.path(),
+        Some(&id),
         crate::recovery::Scratch::Ssh,
         |parent| Ok(parent.to_path_buf()),
     )
@@ -1414,14 +1429,19 @@ fn recovery_removes_external_native_scratch() {
         libc::EOPNOTSUPP,
     ]
     .map(|error| {
-        crate::recovery::with_temporary_files(run.path(), crate::recovery::Scratch::Git, |parent| {
-            if parent == path.parent().unwrap() {
-                return Err(std::io::Error::from_raw_os_error(error).into());
-            }
-            let directory = native_scratch(parent, "scratch-")?;
-            std::fs::write(directory.path().join("data"), b"regular temp directory")?;
-            Ok(directory)
-        })
+        crate::recovery::with_temporary_files(
+            run.path(),
+            Some(&id),
+            crate::recovery::Scratch::Git,
+            |parent| {
+                if parent == path.parent().unwrap() {
+                    return Err(std::io::Error::from_raw_os_error(error).into());
+                }
+                let directory = native_scratch(parent, "scratch-")?;
+                std::fs::write(directory.path().join("data"), b"fallback scratch")?;
+                Ok(directory)
+            },
+        )
         .map(|fallback| fallback.path().starts_with(run.path()))
     });
     cleanup_native_files(run.path(), &id).unwrap();

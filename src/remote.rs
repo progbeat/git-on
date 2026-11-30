@@ -1,5 +1,10 @@
 //! Explicit exact-object fetches. Git's promisor auto-fetch is never the loader.
-use crate::{git::Git, pack_stream, transport};
+use crate::{
+    git::Git,
+    pack_stream,
+    recovery::{with_temporary_files, Scratch},
+    transport,
+};
 use anyhow::{bail, Context, Result};
 use git2::{Oid, Repository};
 use sha2::{Digest, Sha256};
@@ -158,6 +163,7 @@ struct ControlClient {
 pub struct Remote {
     pub git: Git,
     run: PathBuf,
+    run_id: Option<String>,
     https_alternative: Option<String>,
     completed_fetches: u64,
     session_fetch_operations: u64,
@@ -423,6 +429,7 @@ impl Remote {
         url: OsString,
         revision: &OsStr,
         run: &Path,
+        run_id: Option<&str>,
         materialized: bool,
     ) -> Result<(Self, Repository, Oid)> {
         let cwd = &git.cwd;
@@ -458,6 +465,7 @@ impl Remote {
         let mut remote = Self {
             git,
             run: run.to_path_buf(),
+            run_id: run_id.map(str::to_owned),
             https_alternative: github_https_alternative(&text),
             completed_fetches: 0,
             session_fetch_operations: 0,
@@ -602,7 +610,8 @@ impl Remote {
     }
 
     pub(crate) fn verify(&self, repo: &Repository, oid: Oid, kind: git2::ObjectType) -> Result<()> {
-        self.git.verify(oid, kind, Some((repo, &self.run)))
+        self.git
+            .verify_with_run(oid, kind, Some((repo, &self.run)), self.run_id.as_deref())
     }
 
     pub(crate) fn eager_loaded(&self) -> bool {
@@ -1045,14 +1054,26 @@ impl Remote {
     }
 
     pub fn stop_transport(&self) -> Result<()> {
-        self.stop_transport_for_cleanup().map(|_| ())
+        self.stop_transport_for_cleanup(false).map(|_| ())
     }
 
-    pub(crate) fn stop_transport_for_cleanup(&self) -> Result<bool> {
+    pub(crate) fn stop_transport_for_cleanup(&self, check_alternate: bool) -> Result<bool> {
         self.stop_demand_channels()?;
         if let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) {
-            let confirmed = stop_owned_connection(socket, owner)?;
-            return Ok(!confirmed);
+            if stop_owned_connection(socket, owner)? {
+                return Ok(false);
+            }
+            if check_alternate {
+                let alternate = if socket.ends_with(SHORT_SSH_CONTROL_SOCKET) {
+                    SSH_CONTROL_SOCKET
+                } else {
+                    SHORT_SSH_CONTROL_SOCKET
+                };
+                if stop_owned_connection(&socket.with_file_name(alternate), owner)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1083,7 +1104,7 @@ impl Remote {
         };
         let owner = self.socket_owner.insert(owner);
         let run = socket.parent().unwrap();
-        crate::recovery::with_temporary_files(run, crate::recovery::Scratch::Ssh, |directory| {
+        with_temporary_files(run, self.run_id.as_deref(), Scratch::Ssh, |directory| {
             use std::io::ErrorKind::{PermissionDenied, Unsupported};
 
             let unavailable =

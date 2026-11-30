@@ -133,12 +133,17 @@ impl Scratch {
 /// an existing memory filesystem when available, with the run itself as fallback.
 pub(crate) fn with_temporary_files<T>(
     run: &Path,
+    run_id: Option<&str>,
     kind: Scratch,
     prepare: impl Fn(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let Some(id) = run_id else {
+        return prepare(run);
+    };
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     temporary_files_in(
         run,
+        id,
         kind,
         runtime
             .iter()
@@ -175,26 +180,19 @@ fn scratch_io_failed(error: &anyhow::Error) -> bool {
 
 fn temporary_files_in<'a, T>(
     run: &Path,
+    id: &str,
     kind: Scratch,
     candidates: impl Iterator<Item = &'a Path>,
     prepare: impl Fn(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let id = match find_run_lock(run) {
-        Ok(Some((_, id))) => id,
-        Ok(None) => return prepare(run),
-        // A caller can create scratch entries in a writable, searchable parent
-        // without having permission to list it.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return prepare(run),
-        Err(error) => return Err(error.into()),
-    };
-    if let Some(existing) = external_files(run, kind, &id)? {
+    if let Some(existing) = external_files(run, kind, id)? {
         // Keep any helper data already registered for stale-run recovery.
         return match prepare(&existing) {
             Err(error) if scratch_io_failed(&error) => prepare(run),
             result => result,
         };
     }
-    let name = kind.name(&id);
+    let name = kind.name(id);
     let marker = kind.marker(run);
     for parent in candidates
         .filter(|path| path.is_absolute())
@@ -287,12 +285,14 @@ fn external_files(run: &Path, kind: Scratch, id: &str) -> io::Result<Option<Path
 #[test]
 fn an_unavailable_memory_filesystem_uses_the_private_run() {
     let run = tempfile::tempdir().unwrap();
-    let lock = run_lock(run.path(), &uuid::Uuid::new_v4().to_string());
+    let id = uuid::Uuid::new_v4().to_string();
+    let lock = run_lock(run.path(), &id);
     File::create(lock).unwrap();
     let pending = run.path().join("not-mounted");
     assert_eq!(
         temporary_files_in(
             run.path(),
+            &id,
             Scratch::Git,
             [pending.as_path()].into_iter(),
             |path| Ok(path.to_path_buf())
@@ -323,6 +323,7 @@ fn existing_shared_scratch_precedes_the_run_directory() {
     }
     let chosen = temporary_files_in(
         run.path(),
+        &id,
         Scratch::Git,
         [parent].into_iter(),
         |directory| {
@@ -352,7 +353,7 @@ fn scratch_creation_does_not_require_listing_the_parent() {
     let parent = root.path().join("scratch-parent");
     fs::DirBuilder::new().mode(0o300).create(&parent).unwrap();
     let listing = fs::read_dir(&parent);
-    let scratch = temporary_files_in(&parent, Scratch::Git, std::iter::empty(), |directory| {
+    let scratch = with_temporary_files(&parent, None, Scratch::Git, |directory| {
         Ok(tempfile::tempdir_in(directory)?)
     });
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();

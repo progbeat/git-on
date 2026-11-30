@@ -665,6 +665,33 @@ impl Snapshot {
         materialized: bool,
         run_directory: &Path,
     ) -> Result<Self> {
+        Self::load_source_with_run(
+            repo_path,
+            source,
+            treeish,
+            verify,
+            materialized,
+            run_directory,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn load_source_with_run(
+        repo_path: &Path,
+        source: Option<&OsStr>,
+        treeish: &OsStr,
+        verify: bool,
+        materialized: bool,
+        run_directory: &Path,
+        run_id: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(id) = run_id {
+            anyhow::ensure!(
+                uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id),
+                "invalid temporary run id"
+            );
+        }
         let resolved = source
             .map(|source| crate::remote::resolve_source(repo_path, source))
             .transpose()?;
@@ -675,6 +702,7 @@ impl Snapshot {
                     url,
                     treeish,
                     run_directory,
+                    run_id,
                     materialized,
                 )?;
                 (repo, Some(remote), oid, None)
@@ -685,7 +713,7 @@ impl Snapshot {
                     None
                 };
                 let git = crate::git::Git::capture(explicit.as_deref().unwrap_or(repo_path))?;
-                let oid = git.resolve(treeish, run_directory)?;
+                let oid = git.resolve(treeish, run_directory, run_id)?;
                 let repo = git.object_repository()?;
                 (repo, None, oid, Some(crate::git::LocalObjects::new(git)))
             };
@@ -772,18 +800,17 @@ impl Snapshot {
         Ok(())
     }
     pub fn stop_remote_transport(&self) -> Result<()> {
-        self.stop_remote_transport_for_cleanup().map(|_| ())
+        self.stop_remote_transport_for_cleanup(false).map(|_| ())
     }
 
     /// Stop the live transport and report whether SSH recovery is still needed.
     #[doc(hidden)]
-    pub fn stop_remote_transport_for_cleanup(&self) -> Result<bool> {
+    pub fn stop_remote_transport_for_cleanup(&self, check_alternate: bool) -> Result<bool> {
         crate::git::stop_operations();
         let state = self.state()?;
-        let recover_ssh = state
-            .remote
-            .as_ref()
-            .map_or(Ok(false), |remote| remote.stop_transport_for_cleanup())?;
+        let recover_ssh = state.remote.as_ref().map_or(Ok(false), |remote| {
+            remote.stop_transport_for_cleanup(check_alternate)
+        })?;
         if let Some(git) = &state.local_git {
             git.stop()?;
         }

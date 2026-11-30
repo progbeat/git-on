@@ -17,16 +17,24 @@ pub(super) fn selects_from_index(revision: &OsStr) -> bool {
     bytes.starts_with(b":") && !bytes.starts_with(b":/")
 }
 
-pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Result<Oid> {
+pub(super) fn resolve(
+    git: &Git,
+    revision: &OsStr,
+    run_directory: &Path,
+    run_id: Option<&str>,
+) -> Result<Oid> {
     let git_dir = git.repository_dir()?;
     let common = path(git, &["--path-format=absolute", "--git-common-dir"])?;
     let index = git.cwd.join(path(
         git,
         &["--path-format=absolute", "--git-path", "index"],
     )?);
-    crate::recovery::with_temporary_files(run_directory, crate::recovery::Scratch::Git, |parent| {
-        resolve_in(git, revision, git_dir, &common, &index, parent)
-    })
+    crate::recovery::with_temporary_files(
+        run_directory,
+        run_id,
+        crate::recovery::Scratch::Git,
+        |parent| resolve_in(git, revision, git_dir, &common, &index, parent),
+    )
 }
 
 fn resolve_in(

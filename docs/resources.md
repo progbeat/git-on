@@ -69,11 +69,11 @@ The SSH startup marker records the selected control socket name. If its
 ownership record is unavailable and the selected endpoint is live, cleanup
 retains the run for retry. An older empty marker can refer to either name.
 
-Native index revision resolution, private repositories for remote signature
-verification, and SSH recovery try an existing writable tmpfs or ramfs
-at `XDG_RUNTIME_DIR`,
-`/dev/shm`, `/shm` or `/tmpfs`. It uses the private run directory if none is
-usable for helper-file preparation. Native `git verify-commit` and
+For registered CLI runs, native index revision resolution, private repositories
+for remote signature verification, and SSH recovery try an existing writable
+tmpfs or ramfs at `XDG_RUNTIME_DIR`, `/dev/shm`, `/shm` or `/tmpfs`. Helper files
+use the private run directory if none is usable. Library calls use their
+supplied temporary directory for helper files. Native `git verify-commit` and
 `git verify-tag` keep their inherited `TMPDIR` for detached signatures and
 the configured verifier's normal profile.
 

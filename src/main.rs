@@ -678,13 +678,14 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
         };
         let materialized = selected == Backend::Copy
             || (allow_fallback && unavailable.as_ref().is_ok_and(Option::is_some));
-        let snapshot = Snapshot::load_source(
+        let snapshot = Snapshot::load_source_with_run(
             &env::current_dir()?,
             source.as_deref(),
             &tree,
             verify,
             materialized,
             &dir,
+            Some(&id),
         )?;
         observed = Some(snapshot.clone());
 
@@ -828,7 +829,7 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
     git_on::git::stop_operations();
 
     let transport_cleanup = if let Some(snapshot) = &observed {
-        let cleanup = snapshot.stop_remote_transport_for_cleanup();
+        let cleanup = snapshot.stop_remote_transport_for_cleanup(true);
         if let Some(failure) = snapshot.remote_failure() {
             result = Err(anyhow::anyhow!(
                 "remote object loading failed; execution incomplete: {failure}"
