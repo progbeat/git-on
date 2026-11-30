@@ -18,7 +18,7 @@ import sys
 import time
 import unittest
 import uuid
-from support.run_storage import run_directories
+from support.run_storage import run_directories, run_lock
 
 SPEC = importlib.util.spec_from_file_location('git_on_remote_fixtures', Path(__file__).with_name('remote.py'))
 remote = importlib.util.module_from_spec(SPEC)
@@ -735,9 +735,9 @@ class SshRegressionTests(unittest.TestCase):
         native_children = []
         try:
             deadline = time.monotonic() + 5
-            while not any((path / '.state').is_file() for path in run_directories(f.root)) and process.poll() is None and time.monotonic() < deadline:
+            while not any(run_lock(path) for path in run_directories(f.root)) and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(.01)
-            self.assertTrue(any((path / '.state').is_file() for path in run_directories(f.root)), 'runner state was never created')
+            self.assertTrue(any(run_lock(path) for path in run_directories(f.root)), 'runner state was never created')
             deadline = time.monotonic() + 5
             while not native_children and process.poll() is None and time.monotonic() < deadline:
                 for entry in Path('/proc').iterdir():

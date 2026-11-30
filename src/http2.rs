@@ -14,7 +14,7 @@ use git2::Oid;
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    io::{self, Read},
+    io::Read,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
     process::Command,
@@ -124,7 +124,7 @@ enum Body {
 
 struct Response {
     body: Body,
-    error: Option<io::Error>,
+    error: Option<anyhow::Error>,
     stop: Arc<AtomicBool>,
     idle: Option<ResponseIdle>,
     location: Option<Vec<u8>>,
@@ -142,12 +142,14 @@ impl Handler for Response {
                 bytes.extend_from_slice(data);
                 Ok(())
             }
-            Body::Discovery(_) => Err(io::Error::other("Git HTTP discovery response is oversized")),
-            Body::Reply(stream) if self.h2 && self.ok && self.git_pack => {
-                stream.write_http(data).map_err(io::Error::other)
-            }
+            Body::Discovery(_) => Err(anyhow::anyhow!("Git HTTP discovery response is oversized")),
+            Body::Reply(stream) if self.h2 && self.ok && self.git_pack => stream.write_http(data),
             Body::Streaming(decoder) if self.h2 && self.ok && self.git_pack => {
-                return decoder.push(data);
+                match decoder.push(data) {
+                    Ok(true) => return Ok(data.len()),
+                    Ok(false) => return Err(WriteError::Pause),
+                    Err(error) => Err(error),
+                }
             }
             Body::Reply(_) | Body::Streaming(_) => Ok(()),
         };
@@ -402,7 +404,7 @@ impl Client {
             if let Some(result) = done {
                 let mut easy = self.multi.remove2(handle)?;
                 if let Some(error) = easy.get_mut().error.take() {
-                    return Err(error.into());
+                    return Err(error);
                 }
                 result?;
                 return Ok(easy);
@@ -482,7 +484,7 @@ impl Client {
         }
         let complete: Vec<_> = self
             .decoding
-            .iter()
+            .iter_mut()
             .filter_map(|(&token, (decoder, _))| decoder.result().map(|result| (token, result)))
             .collect();
         for (token, result) in complete {
@@ -501,7 +503,7 @@ impl Client {
         results: &mut Vec<(usize, Result<pack_stream::Received>)>,
     ) -> Result<()> {
         // Drain curl's input and completion messages before testing for idle
-        // streams. A paused write callback is waiting for local processing.
+        // streams. Publication can still be processing earlier objects.
         let mut expired = Vec::new();
         for (&token, handle) in &mut self.active {
             let response = handle.get_mut();
@@ -511,10 +513,10 @@ impl Client {
             };
             if decoder.is_paused() {
                 idle.reset();
-            } else if decoder.has_pending_input() {
+            } else if decoder.has_pending_output() {
                 continue;
             } else if let Err(error) = idle.check() {
-                response.error = Some(error);
+                response.error = Some(error.into());
                 expired.push(token);
             }
         }
@@ -531,8 +533,7 @@ impl Client {
             let Body::Streaming(decoder) = &mut handle.get_mut().body else {
                 continue;
             };
-            // The worker can fail while curl is paused with a full queue.
-            // A successful decoder cannot finish before its input is closed.
+            // Entry processing can fail before curl has seen the end of the pack.
             if let Some(result) = decoder.result() {
                 stopped.push((
                     token,
@@ -591,7 +592,7 @@ impl Client {
         outcome: Result<(), curl::Error>,
     ) -> Result<()> {
         if let Some(error) = response.get_mut().error.take() {
-            return Err(error.into());
+            return Err(error);
         }
         if self.stop.load(Ordering::Relaxed) {
             return Err(OperationCancelled.into());

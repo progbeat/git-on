@@ -30,14 +30,13 @@ consumed the requested range. The FUSE reply sends that range directly.
 Local packed objects use libgit2 when available. The native batch reader
 streams objects from local stores that libgit2 cannot read.
 
-Mounted HTTPS reads decode responses outside the network dispatcher. A large
-victim stays readable in memory while its spill is written. Independent
-requests can complete during that write. Each response has a bounded input
-queue and pauses its own HTTP/2 stream when the queue fills. Foreground
-reads and read-ahead have separate limits on concurrent decoders. The current
-implementation copies incoming HTTP/2 chunks into that queue. The
-[buffer contract](specification.md#internal-storage-and-buffers) calls for
-sharing or transferring those buffers.
+Mounted HTTPS reads inflate entries directly from libcurl's receive buffer.
+A worker takes ownership of each entry, resolves deltas, and publishes objects
+as soon as they are verified and available for reading. Other streams can
+advance during delta resolution or a spill. libcurl retains the input when
+pending entry buffers reach the receive budget. Git-on resumes from the last
+decoded entry. Retained delta bases can keep their original compressed bytes
+past the lifetime of the libcurl callback.
 
 ## Metadata and source decoding
 
@@ -63,11 +62,18 @@ cover enumerated directories and do not preload leaf contents or subtrees.
 
 Raw backing uses one file per spilled original object. The store shares one
 recent read descriptor. Git-on decodes incoming Git packs from HTTPS and OpenSSH
-streams, keeping active decoder state in memory. The current implementation
-still writes recovery and group ownership metadata to the temporary
-filesystem. Scratch for native index revision resolution and signature
-verification can fall back from tmpfs to the private run directory. These
-paths still need to meet the [storage contract](specification.md#internal-storage-and-buffers).
+streams, keeping active decoder state in memory. Empty lock and group
+ownership entries identify the runtime directories. Links in the private run
+locate external Git scratch and SSH ownership records for `--cleanup`.
+
+Native index revision resolution, private repositories for remote signature
+verification, and SSH recovery use the run directory when it is already on a
+memory filesystem. Otherwise
+Git-on tries an existing writable tmpfs or ramfs at `XDG_RUNTIME_DIR`,
+`/dev/shm`, `/shm` or `/tmpfs`. It uses the private run directory if none is
+usable for helper-file preparation. Native `git verify-commit` and
+`git verify-tag` keep their inherited `TMPDIR` for detached signatures and
+the configured verifier's normal profile.
 
 Git-on and executed commands inherit the host's file-size limits and
 `SIGXFSZ` disposition. When a write returns `EFBIG`, it follows the ordinary

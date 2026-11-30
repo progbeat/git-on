@@ -1,6 +1,8 @@
-# 1.5.5
+# 1.5.6
 <!-- Bump: patch -->
 
-- Skip redundant spill verification when preparing a mounted file's first
-  content change. Reads of unchanged files continue to verify original data.
-- Respect the inherited host disposition of the file-size limit signal.
+- Decode HTTP/2 pack data directly in the receive callback and publish verified
+  objects while the transfer is still running.
+- Keep askpass settings in memory. Use existing memory filesystems for native
+  Git scratch and SSH recovery when available, with the usual temporary
+  directory as a fallback. Current cleanup still recognizes older runs.

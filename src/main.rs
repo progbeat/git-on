@@ -5,9 +5,10 @@ use git_on::{
     git::set_foreground as foreground,
     platform::{ensure_unmounted, mount_is_ours},
     policy::WritePolicy,
+    recovery,
     snapshot::Snapshot,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM},
     iterator::Signals,
@@ -30,43 +31,26 @@ use std::{
 mod cli;
 mod run_directory;
 
-// Ephemeral recovery information only: no invocation history, arguments or logs.
-#[derive(Serialize, Deserialize)]
-struct Recovery {
+#[derive(Deserialize)]
+struct LegacyRecovery {
     format: String,
     id: String,
-    // Preserve these fields when reading recovery records from 1.5.2.
-    #[serde(skip_serializing)]
     git_dir: Option<PathBuf>,
-    #[serde(skip_serializing)]
     pin_ref: Option<String>,
-    #[serde(skip_serializing)]
     tree_oid: Option<String>,
 }
 fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)?;
     Ok(())
 }
-fn save(dir: &Path, state: &Recovery) -> Result<()> {
-    let path = dir.join(".state-new");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    serde_json::to_writer(&mut f, state)?;
-    f.flush()?;
-    fs::rename(path, dir.join(".state"))?;
-    Ok(())
-}
-fn lock(dir: &Path, create: bool) -> Result<File> {
+fn lock(path: &Path, create: bool) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(create)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(".lock"))?;
+        .open(path)?;
     anyhow::ensure!(f.metadata()?.is_file(), "invalid temporary run lock");
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         bail!("run is active or locked");
@@ -275,20 +259,33 @@ impl Drop for Mounted {
 }
 #[cfg(target_os = "macos")]
 fn attach_nfs(mounted: &Mounted, policy: WritePolicy, signals: &mut Signals) -> Result<()> {
-    use std::io::{Read, Seek};
+    use std::{
+        io::{self, Read},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
     #[cfg(feature = "test-metrics")]
     if env::var_os("GIT_ON_TEST_NFS_MOUNT_ERROR").as_deref() == Some(std::ffi::OsStr::new("1")) {
         bail!("test NFS mount failure");
     }
-    let mut diagnostic = tempfile::tempfile_in(mounted.mountpoint.parent().unwrap())?;
-    let mut helper =
-        git_on::backend::nfs::Session::mount_command(&mounted.mountpoint, &mounted.id, policy)?
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(diagnostic.try_clone()?)
-            .spawn()
-            .context("start mount_nfs")?;
+    let mut command =
+        git_on::backend::nfs::Session::mount_command(&mounted.mountpoint, &mounted.id, policy)?;
+    let (mut stderr, writer) = UnixStream::pair()?;
+    let diagnostic = std::thread::Builder::new()
+        .name("mount-nfs-stderr".into())
+        .spawn(move || -> io::Result<Vec<u8>> {
+            let mut message = Vec::new();
+            (&mut stderr).take(4096).read_to_end(&mut message)?;
+            io::copy(&mut stderr, &mut io::sink())?;
+            Ok(message)
+        })?;
+    let mut helper = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(OwnedFd::from(writer))
+        .spawn()
+        .context("start mount_nfs")?;
+    drop(command);
     let status = loop {
         if git_on::git::cancelled_signal().is_some() || mounted.failed() {
             kill_group(helper.id(), libc::SIGKILL);
@@ -308,9 +305,9 @@ fn attach_nfs(mounted: &Mounted, policy: WritePolicy, signals: &mut Signals) -> 
         }
     };
     if !status.success() {
-        let mut message = Vec::new();
-        diagnostic.rewind()?;
-        diagnostic.take(4096).read_to_end(&mut message)?;
+        let message = diagnostic
+            .join()
+            .map_err(|_| anyhow::anyhow!("mount_nfs diagnostic reader failed"))??;
         bail!(
             "mount_nfs returned {status}: {}",
             String::from_utf8_lossy(&message).trim()
@@ -463,15 +460,25 @@ fn relay_job_control(pid: u32, terminal: &Terminal) -> Result<()> {
 fn cleanup(dir: &Path) -> Result<()> {
     let dir = fs::canonicalize(dir)?;
     let _group = run_directory::Group::for_run(&dir);
-    let record = dir.join(".state");
-    // A cleaner that already consumed the record is removing the lock.
-    anyhow::ensure!(record.try_exists()?, "unrecognized temporary directory");
-    let held_lock = lock(&dir, false)?;
-    let state: Recovery = serde_json::from_reader(File::open(&record)?)?;
-    if state.format != "git-on-temp-v1" {
-        bail!("unrecognized temporary directory");
-    }
-    if mount_is_ours(&dir, &state.id)? {
+    let (held_lock, id, marker, legacy) = match recovery::find_run_lock(&dir)? {
+        Some((path, id)) => {
+            let file = lock(&path, false)?;
+            recovery::validate_run_lock(&path, &file)?;
+            (file, id, path, None)
+        }
+        None => {
+            let record = dir.join(".state");
+            anyhow::ensure!(record.try_exists()?, "unrecognized temporary directory");
+            let file = lock(&dir.join(".lock"), false)?;
+            let state: LegacyRecovery = serde_json::from_reader(File::open(&record)?)?;
+            anyhow::ensure!(
+                state.format == "git-on-temp-v1",
+                "unrecognized temporary directory"
+            );
+            (file, state.id.clone(), record, Some(state))
+        }
+    };
+    if mount_is_ours(&dir, &id)? {
         #[cfg(target_os = "linux")]
         clean_unmount(&dir.join("mount"))?;
         #[cfg(target_os = "macos")]
@@ -479,15 +486,21 @@ fn cleanup(dir: &Path) -> Result<()> {
     }
     ensure_unmounted(&dir)?;
     git_on::remote::stop_connection(&dir.join("ssh-control"))?;
-    #[cfg(target_os = "linux")]
-    git_on::git::cleanup_native_scratch(&dir, &state.id)?;
+    recovery::cleanup_native_files(&dir, &id)?;
     #[cfg(target_os = "macos")]
-    git_on::platform::cleanup_nfs_socket(&state.id)?;
+    git_on::platform::cleanup_nfs_socket(&id)?;
     git_on::materialize::prepare_cleanup(&dir.join("mount"))?;
     // Finish checked mount and socket teardown even when the old record
     // must remain available to release its source ref with the prior version.
+    if let Some(state) = &legacy {
+        check_legacy_ref(&dir, state)?;
+    }
+    remove_run(&dir, &marker, legacy.is_some(), || drop(held_lock))
+}
+
+fn check_legacy_ref(dir: &Path, state: &LegacyRecovery) -> Result<()> {
     if let (Some(pin), Some(repository)) = (&state.pin_ref, &state.git_dir) {
-        if !repository.starts_with(&dir) {
+        if !repository.starts_with(dir) {
             anyhow::ensure!(
                 pin == &format!("refs/git-on/{}", state.id),
                 "invalid legacy source reference in recovery record"
@@ -517,15 +530,17 @@ fn cleanup(dir: &Path) -> Result<()> {
             };
         }
     }
-    remove_run(&dir, || drop(held_lock))
+    Ok(())
 }
 
-fn remove_run(dir: &Path, release_lock: impl FnOnce()) -> Result<()> {
-    // Keep the recovery record until all removable data is gone, then remove
-    // it under the lock so no second cleaner can take over.
+fn remove_run(dir: &Path, marker: &Path, legacy: bool, release_lock: impl FnOnce()) -> Result<()> {
+    // Keep the run recognizable until all removable data is gone. Retire its
+    // marker while still holding the lock so no second cleaner can take over.
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if matches!(entry.file_name().as_encoded_bytes(), b".state" | b".lock") {
+        if entry.file_name() == marker.file_name().unwrap()
+            || legacy && entry.file_name() == ".lock"
+        {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -534,10 +549,10 @@ fn remove_run(dir: &Path, release_lock: impl FnOnce()) -> Result<()> {
             fs::remove_file(entry.path())?;
         }
     }
-    match fs::remove_file(dir.join(".state")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if legacy {
+        fs::remove_file(marker)?;
+    } else {
+        fs::rename(marker, dir.join(".git-on-lock-retired"))?;
     }
     // An open writable lock can leave a busy unlinked file on NFS.
     release_lock();
@@ -624,16 +639,16 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
     let (_group, dir, id) = run_directory::Group::create().with_context(|| {
             format!("cannot create a private snapshot in {}; check the directory's write/search permissions and available space, or choose another TMPDIR", env::temp_dir().display())
         })?;
-    let held_lock = lock(&dir, true).inspect_err(|_| {
+    let marker = recovery::run_lock(&dir, &id);
+    let held_lock = (|| -> Result<_> {
+        let pending = dir.join(".git-on-lock-start");
+        let file = lock(&pending, true)?;
+        fs::rename(pending, &marker)?;
+        Ok(file)
+    })()
+    .inspect_err(|_| {
         let _ = fs::remove_dir_all(&dir);
     })?;
-    let state = Recovery {
-        format: "git-on-temp-v1".into(),
-        id: id.clone(),
-        git_dir: None,
-        pin_ref: None,
-        tree_oid: None,
-    };
     let mut observed = None;
     let mut progress = None;
     #[cfg(feature = "test-metrics")]
@@ -646,7 +661,6 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
                 bail!("invalid test metrics descriptor");
             }
         }
-        save(&dir, &state)?;
         let progress = progress.insert(git_on::terminal_ui::StartupProgress::start(
             invoked, &tree, &dir,
         )?);
@@ -848,18 +862,12 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
         ensure_unmounted(&dir)?;
         // Also cover errors before an observed Snapshot could be returned.
         git_on::remote::stop_connection(&dir.join("ssh-control"))?;
-        #[cfg(target_os = "linux")]
-        git_on::git::cleanup_native_scratch(&dir, &id)?;
+        recovery::cleanup_native_files(&dir, &id)?;
         #[cfg(target_os = "macos")]
         git_on::platform::cleanup_nfs_socket(&id)?;
         git_on::materialize::prepare_cleanup(&dir.join("mount"))?;
-        match fs::remove_file(dir.join(git_on::remote::SSH_CONTROL_OWNER_FILE)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("remove SSH recovery identity"),
-        }
         drop(observed.take());
-        remove_run(&dir, || drop(held_lock))
+        remove_run(&dir, &marker, false, || drop(held_lock))
     })();
 
     if let Err(e) = cleanup_result {
@@ -1109,23 +1117,14 @@ mod tests {
             }
         }
     }
-    fn recovery() -> Recovery {
-        Recovery {
-            format: "git-on-temp-v1".into(),
-            id: "unit-test".into(),
-            git_dir: None,
-            pin_ref: None,
-            tree_oid: None,
-        }
-    }
     #[test]
     fn recovery_refuses_active_runs_and_removes_disposable_state() {
         let _serial = PROCESS_TEST_LOCK.lock().unwrap();
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("temp");
         private_dir(&dir).unwrap();
-        let held = lock(&dir, true).unwrap();
-        save(&dir, &recovery()).unwrap();
+        let marker = recovery::run_lock(&dir, &uuid::Uuid::new_v4().to_string());
+        let held = lock(&marker, true).unwrap();
         assert!(cleanup(&dir).unwrap_err().to_string().contains("active"));
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(held);
@@ -1138,10 +1137,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("run");
         private_dir(&dir).unwrap();
-        let held = lock(&dir, true).unwrap();
-        save(&dir, &recovery()).unwrap();
+        let marker = recovery::run_lock(&dir, &uuid::Uuid::new_v4().to_string());
+        let held = lock(&marker, true).unwrap();
         fs::write(dir.join("payload"), b"disposable").unwrap();
-        remove_run(&dir, || {
+        remove_run(&dir, &marker, false, || {
             drop(held);
             let error = cleanup(&dir).unwrap_err();
             assert!(error

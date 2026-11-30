@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SSH_CONTROL_OWNER_FILE: &str = "ssh-control-owner";
+const SSH_CONTROL_OWNER_FILE: &str = "ssh-control-owner";
 const SSH_CONTROL_SOCKET: &str = "ssh-control";
 const SHORT_SSH_CONTROL_SOCKET: &str = "ssh";
 const SSH_STANDBY_DELAY: Duration = Duration::from_millis(250);
@@ -1057,16 +1057,18 @@ impl Remote {
             inode: metadata.ino(),
             client: Some(client.clone()),
         };
-        self.socket_owner = Some(owner.clone());
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(socket.parent().unwrap().join(SSH_CONTROL_OWNER_FILE))
-            .context("record owned SSH control socket")?;
-        serde_json::to_writer(&mut file, &owner)?;
-        std::io::Write::flush(&mut file)?;
-        Ok(())
+        let owner = self.socket_owner.insert(owner);
+        crate::recovery::with_temporary_files(
+            socket.parent().unwrap(),
+            crate::recovery::Scratch::Ssh,
+            |directory| {
+                let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+                serde_json::to_writer(&mut pending, owner)?;
+                fs::hard_link(pending.path(), directory.join(SSH_CONTROL_OWNER_FILE))?;
+                Ok(())
+            },
+        )
+        .context("record owned SSH control socket")
     }
     pub fn failure(&self) -> Option<String> {
         self.failed
@@ -1140,8 +1142,25 @@ impl Drop for Remote {
 /// Recovery callers must validate and lock that run before invoking this.
 /// The standard socket path also recognizes the short name through its recorded identity.
 pub fn stop_connection(socket: &Path) -> Result<()> {
-    let record = socket.parent().unwrap().join(SSH_CONTROL_OWNER_FILE);
+    let run = socket.parent().unwrap();
+    let directory = crate::recovery::recovery_files(run)?;
+    let mut record = directory.join(SSH_CONTROL_OWNER_FILE);
+    if directory != run
+        && matches!(fs::symlink_metadata(&record), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        record = run.join(SSH_CONTROL_OWNER_FILE);
+    }
     if !fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        if crate::recovery::external_files_registered(run) {
+            let short = run.join(SHORT_SSH_CONTROL_SOCKET);
+            for path in [socket, &short] {
+                if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+                    && !endpoint_absent(path)?
+                {
+                    bail!("SSH ownership record is unavailable for a live control socket");
+                }
+            }
+        }
         return Ok(());
     }
     let Some(value) = File::open(record)

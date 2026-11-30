@@ -24,7 +24,20 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
         git,
         &["--path-format=absolute", "--git-path", "index"],
     )?);
-    let scratch = super::native_scratch(run_directory, "git-on-index-")?;
+    crate::recovery::with_temporary_files(run_directory, crate::recovery::Scratch::Git, |parent| {
+        resolve_in(git, revision, git_dir, &common, &index, parent)
+    })
+}
+
+fn resolve_in(
+    git: &Git,
+    revision: &OsStr,
+    git_dir: &Path,
+    common: &Path,
+    index: &Path,
+    parent: &Path,
+) -> Result<Oid> {
+    let scratch = super::native_scratch(parent, "git-on-index-")?;
     // Git reads a missing split-index base from beside the primary index,
     // but refreshes only the path in its Git directory. The usual index
     // therefore needs no copy. Preserve git-dir-first lookup for a separate
@@ -35,10 +48,10 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
     let separate_index = index_location != git_dir;
     let private_index = scratch.path().join("index");
     let effective_index = if separate_index {
-        symlink(&index, &private_index)?;
-        &private_index
+        symlink(index, &private_index)?;
+        private_index.as_path()
     } else {
-        &index
+        index
     };
     let head = git_dir.join("HEAD");
     let private_head = scratch.path().join("HEAD");
@@ -62,7 +75,7 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
             .args(["-c", "core.fsmonitor=false"])
             .arg("--git-dir")
             .arg(scratch.path())
-            .env("GIT_COMMON_DIR", &common)
+            .env("GIT_COMMON_DIR", common)
             .env("GIT_INDEX_FILE", effective_index)
             .env("TMPDIR", scratch.path())
             .env("LC_ALL", "C");

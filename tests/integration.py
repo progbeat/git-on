@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from support.run_storage import run_directories
+from support.run_storage import run_directories, run_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 PARSER = argparse.ArgumentParser(description=__doc__)
@@ -200,7 +200,10 @@ class CliTests(RepositoryTest):
             self.assertTrue(ready.exists(), "interactive command did not start")
             child = int(ready.read_text())
             run, = run_directories(self.system_tmp)
-            self.assertTrue(list(self.system_tmp.rglob(".git-on-terminal-*")))
+            self.assertFalse((run / ".state").exists())
+            self.assertIsNotNone(run_lock(run))
+            prompt_directory, = run.glob(".git-on-terminal-*")
+            self.assertFalse((prompt_directory / "environment").exists())
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             pid = None
@@ -433,7 +436,9 @@ class CliTests(RepositoryTest):
 
     def test_cleanup_rejects_unrelated_missing_and_symlinked_directories(self):
         unrelated = self.root / "unrelated"
-        unrelated.mkdir()
+        unrelated.mkdir(mode=0o700)
+        foreign_lock = unrelated / ".lock-12345678-1234-1234-1234-123456789abc"
+        foreign_lock.touch(mode=0o600)
         sentinel = unrelated / "sentinel"
         sentinel.write_text("preserve")
         alias = self.root / "alias"
@@ -443,7 +448,7 @@ class CliTests(RepositoryTest):
                 result = self.cleanup_run(target)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(sentinel.read_text(), "preserve")
-                self.assertEqual(list(unrelated.iterdir()), [sentinel])
+                self.assertEqual(set(unrelated.iterdir()), {foreign_lock, sentinel})
                 self.assertTrue(alias.is_symlink())
 
     def test_cleanup_rejects_malformed_state_without_deleting_contents(self):
@@ -2344,7 +2349,7 @@ print(index)
             for run in runs:
                 self.assertEqual(run.parent, self.system_tmp / "git-on")
                 self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
-                self.assertTrue((run / ".state").is_file())
+                self.assertIsNotNone(run_lock(run))
                 self.assertFalse((run / "manifest.json").exists())
                 self.assertFalse((run / "stdout.log").exists())
                 self.assertFalse((run / "stderr.log").exists())
@@ -2760,7 +2765,7 @@ assert p.exists()
                 mountpoints = [line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()]
             self.assertIn(str(run / "mount"), mountpoints, "busy mount must remain for recovery")
             self.assertTrue((run / "backing").is_dir())
-            self.assertTrue((run / ".state").is_file())
+            self.assertIsNotNone(run_lock(run))
             cleanup = self.cleanup_run(run)
             if sys.platform == "darwin":
                 self.assert_success(cleanup)  # The checked recovery detaches a dead server.
@@ -2852,7 +2857,7 @@ time.sleep(300)
         process, run, _ = self.start_sleeping_run()
         active_cleanup = self.cleanup_run(run)
         self.assertNotEqual(active_cleanup.returncode, 0)
-        self.assertTrue((run / ".state").is_file())
+        self.assertIsNotNone(run_lock(run))
         self.assertTrue((run / "backing").is_dir())
         process.send_signal(signal.SIGTERM)
         _, stderr = process.communicate(timeout=15)
@@ -2865,7 +2870,7 @@ time.sleep(300)
         try: os.killpg(child_pid, signal.SIGKILL)
         except ProcessLookupError: pass
         process.communicate(timeout=10)
-        self.assertTrue((run / ".state").is_file())
+        self.assertIsNotNone(run_lock(run))
         self.assertTrue((run / "backing").is_dir())
         self.assert_success(self.cleanup_run(run))
         self.assertFalse(run.exists())
@@ -2937,7 +2942,9 @@ run = Path.cwd().parent
 assert Path.cwd().name == 'mount'
 assert run.parent == Path(os.environ['TMPDIR']) / 'git-on'
 assert stat.S_IMODE(run.stat().st_mode) == 0o700
-assert (run / '.state').is_file()
+lock, = run.glob('.git-on-lock-????????-????-????-????-????????????')
+assert lock.is_file() and lock.stat().st_size == 0
+assert not (run / '.state').exists()
 assert (run / 'backing').is_dir()
 assert not (run / 'manifest.json').exists()
 assert not (run / 'stdout.log').exists()

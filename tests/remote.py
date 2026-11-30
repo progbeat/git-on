@@ -33,7 +33,7 @@ import unittest
 import unicodedata
 from urllib.parse import urlsplit
 
-from support.run_storage import run_directories
+from support.run_storage import run_directories, run_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 PARSER = argparse.ArgumentParser()
@@ -979,6 +979,15 @@ class RemoteTests(unittest.TestCase):
                 self.assertFalse(any(x['wants'] for x in f.requests[requests:]),'unsupported selector fetched objects')
     def test_ssh_signatures_over_https_ignore_replace_refs_and_reject_unsigned_objects(self):
         f=self.f; signed,allowed=self.signing(); url=f.https(); self.addCleanup(f.server.shutdown)
+        programs = f.root / 'verification-profile'
+        programs.mkdir()
+        ssh_keygen = programs / 'ssh-keygen'
+        ssh_keygen.write_text(
+            '#!/bin/sh\n'
+            f'[ "$TMPDIR" = {shlex.quote(str(f.root))} ] || exit 87\n'
+            f'exec {shlex.quote(shutil.which("ssh-keygen"))} "$@"\n')
+        ssh_keygen.chmod(0o700)
+        f.env['PATH'] = str(programs) + os.pathsep + f.env['PATH']
         replacement_tree=f.git('mktree',data=f'100644 blob {f.other}\tfile\n'.encode())
         replacement=f.git('commit-tree',replacement_tree,data=b'different replacement\n')
         f.git('update-ref','refs/replace/'+signed,replacement)
@@ -989,7 +998,8 @@ class RemoteTests(unittest.TestCase):
             self.assertEqual(value['data'],'expected\n'); f.finish(process)
         # Local verification uses the same effective inherited git -c settings.
         f.cwd=f.repo
-        process=f.probe('local',signed,verify=True); f.line(process); f.operation(process,'read deep/file'); f.finish(process)
+        process=f.probe('local',signed,verify=True); f.line(process)
+        f.operation(process,'read deep/file'); f.finish(process)
         # Native Git resolves REV:path to its tree, which cannot carry a
         # signature. Do not silently verify a different revision prefix.
         process=f.probe('local',signed+':deep',verify=True)
@@ -1025,6 +1035,7 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(f.line(process)['tree'],f.tree)
                 value,_=f.operation(process,'read deep/file')
                 self.assertEqual(value['data'],'expected\n'); f.finish(process)
+
     def test_native_openpgp_verification_uses_git_configuration(self):
         f=self.f; home=f.root/'gnupg'; home.mkdir(mode=0o700)
         env=dict(f.env,GNUPGHOME=str(home))
@@ -1122,7 +1133,9 @@ class RemoteTests(unittest.TestCase):
         self.assertFalse(select.select([descriptor],[],[],.1)[0],'startup native operation unexpectedly stopped with runner death')
         self.assertFalse((directory/'ssh-control-owner').exists())
         self.assertFalse(any(line.split()[4]==str(directory/'mount') for line in Path('/proc/self/mountinfo').read_text().splitlines()))
-        with (directory/'.lock').open('rb') as held: fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        lock = run_lock(directory)
+        self.assertIsNotNone(lock)
+        with lock.open('rb') as held: fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
         # This live pidfd identifies only the disposable child captured above.
         os.killpg(native_pid,signal.SIGKILL)
         self.assertTrue(select.select([descriptor],[],[],5)[0])
@@ -2588,7 +2601,11 @@ print('delta payload verified')
                 with contextlib.suppress(ProcessLookupError): signal.pidfd_send_signal(master_fd,signal.SIGTERM)
             os.close(master_fd)
         self.addCleanup(dispose_master)
-        self.assertTrue((directory/'ssh-control-owner').is_file())
+        scratch = directory / '.ssh-recovery'
+        owner = (scratch if scratch.is_dir() else directory) / 'ssh-control-owner'
+        self.assertTrue(owner.is_file())
+        if scratch.is_dir():
+            self.assertFalse((directory / 'ssh-control-owner').exists())
         def cleanup():
             with contextlib.suppress(ProcessLookupError): os.killpg(state['pid'],signal.SIGKILL)
             if process.poll() is None: process.kill()
@@ -2597,10 +2614,12 @@ print('delta payload verified')
         self.addCleanup(cleanup)
         active=subprocess.run([str(OPTIONS.binary.resolve()),'--cleanup',str(directory)],capture_output=True,timeout=10)
         self.assertNotEqual(active.returncode,0); self.assertTrue((directory/'backing').exists())
-        recovery=json.loads((directory/'.state').read_text())
+        lock = run_lock(directory)
+        self.assertIsNotNone(lock)
+        run_id = lock.name.removeprefix('.git-on-lock-')
         mountpoint=directory/'mount'
         def mounted():
-            return any(line.split()[4]==str(mountpoint) and 'git-on:'+recovery['id'] in line
+            return any(line.split()[4]==str(mountpoint) and 'git-on:'+run_id in line
                        for line in Path('/proc/self/mountinfo').read_text().splitlines())
         self.assertTrue(mounted())
         self.assertEqual((mountpoint/'out/result').read_bytes(),b'recover')
@@ -2617,19 +2636,54 @@ print('delta payload verified')
         self.assertEqual(json.loads(inaccessible.stdout)['errno'],errno.ENOTCONN)
         self.assertEqual(subprocess.run(control,capture_output=True,timeout=5).returncode,0)
         self.assertFalse(select.select([master_fd],[],[],0)[0])
-        self.assertTrue((directory/'ssh-control-owner').is_file())
+        self.assertTrue(owner.is_file())
         self.assertTrue(any(path.is_file() and path.read_bytes()==b'recover'
                             for path in (directory/'backing').iterdir()),'raw writable payload was lost')
-        self.assertTrue((directory/'ssh-control-owner').is_file())
         # Kernel flock ownership ends with the killed process.
-        for lockfile in (directory/'.lock',):
-            with lockfile.open('rb') as held:
-                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                fcntl.flock(held,fcntl.LOCK_UN)
+        with lock.open('rb') as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(held,fcntl.LOCK_UN)
         print('SIGKILL runtime evidence:',json.dumps(dict(mount_remaining=mounted(),
               mount_errno=errno.ENOTCONN,child_alive=True,ssh_master_alive=True,
               run_retained=True,locks_released=True)),flush=True)
         os.killpg(state['pid'],signal.SIGKILL); process.communicate(timeout=10)
+        if scratch.is_dir():
+            owned = scratch.resolve()
+            unavailable = owned.with_name(owned.name + '-hidden')
+            owned.rename(unavailable)
+            try:
+                unavailable_result = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
+                                                    capture_output=True, timeout=20)
+                self.assertNotEqual(unavailable_result.returncode, 0)
+                self.assertIn(b'SSH ownership record is unavailable', unavailable_result.stderr)
+                self.assertFalse(select.select([master_fd], [], [], 0)[0])
+                self.assertTrue(directory.exists())
+            finally:
+                unavailable.rename(owned)
+
+            nested_ready = f.root / 'nested-scratch-mount'
+            nested_code = ("import os,signal,sys; from pathlib import Path; "
+                           "Path('keep').write_text('nested mount'); "
+                           "p=Path(sys.argv[1]); q=p.with_suffix('.new'); "
+                           "q.write_text(os.getcwd()); q.replace(p); signal.pause()")
+            nested = subprocess.Popen(
+                [str(OPTIONS.binary.resolve()), str(f.repo), 'HEAD', '--backend=fuse',
+                 '--write-policy=all', '--', sys.executable, '-c', nested_code, str(nested_ready)],
+                cwd=f.cwd, env=dict(f.env, TMPDIR=str(scratch.resolve())), stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 10
+                while not nested_ready.exists() and nested.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(nested_ready.exists(), 'nested scratch mount did not start')
+                guarded = subprocess.run([str(OPTIONS.binary.resolve()), '--cleanup', str(directory)],
+                                         capture_output=True, timeout=20)
+                self.assertNotEqual(guarded.returncode, 0)
+                self.assertIn(b'a mount remains below', guarded.stderr)
+                self.assertEqual((Path(nested_ready.read_text()) / 'keep').read_text(), 'nested mount')
+            finally:
+                if nested.poll() is None:
+                    nested.terminate()
+                nested.communicate(timeout=15)
         stale=subprocess.run([str(OPTIONS.binary.resolve()),'--cleanup',str(directory)],capture_output=True,timeout=20)
         self.assertEqual(stale.returncode,0,stale.stderr); self.assertFalse(directory.exists())
         self.assertFalse(mounted())
@@ -2705,9 +2759,11 @@ print('delta payload verified')
         helper_text,point=ready.read_text().splitlines(); helper_pid=int(helper_text)
         helper_fd=os.pidfd_open(helper_pid)
         mountpoint=Path(point); directory=mountpoint.parent
-        state=json.loads((directory/'.state').read_text())
+        lock = run_lock(directory)
+        self.assertIsNotNone(lock)
+        run_id = lock.name.removeprefix('.git-on-lock-')
         def mounted():
-            return any(line.split()[4]==str(mountpoint) and 'git-on:'+state['id'] in line
+            return any(line.split()[4]==str(mountpoint) and 'git-on:'+run_id in line
                        for line in Path('/proc/self/mountinfo').read_text().splitlines())
         self.assertTrue(mounted()); self.assertFalse(child.exists())
         process.kill(); self.assertEqual(process.wait(timeout=10),-signal.SIGKILL)
@@ -2781,7 +2837,9 @@ print('delta payload verified')
         self.assertEqual(process.returncode,125,errors)
         self.assertIn(b'recorded SSH shutdown executable changed',errors)
         self.assertIn(str(directory).encode(),errors)
-        self.assertTrue((directory/'ssh-control-owner').is_file())
+        scratch = directory / '.ssh-recovery'
+        owner = (scratch if scratch.is_dir() else directory) / 'ssh-control-owner'
+        self.assertTrue(owner.is_file())
         self.assertFalse(select.select([master_fd],[],[],0)[0])
         self.assertFalse(any(line.split()[4]==str(directory/'mount') for line in Path('/proc/self/mountinfo').read_text().splitlines()))
         original.replace(selected)
