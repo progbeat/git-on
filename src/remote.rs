@@ -1070,24 +1070,39 @@ impl Remote {
             client: Some(client.clone()),
         };
         let owner = self.socket_owner.insert(owner);
-        crate::recovery::with_temporary_files(
-            socket.parent().unwrap(),
-            crate::recovery::Scratch::Ssh,
-            |directory| {
-                let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-                serde_json::to_writer(&mut pending, owner)?;
-                let path = directory.join(SSH_CONTROL_OWNER_FILE);
-                if let Err(failed) = pending.persist_noclobber(&path) {
-                    use std::io::ErrorKind::{PermissionDenied, Unsupported};
-                    if !matches!(failed.error.kind(), PermissionDenied | Unsupported) {
-                        return Err(failed.error.into());
+        let run = socket.parent().unwrap();
+        crate::recovery::with_temporary_files(run, crate::recovery::Scratch::Ssh, |directory| {
+            use std::io::ErrorKind::{PermissionDenied, Unsupported};
+
+            let unavailable =
+                |error: &std::io::Error| matches!(error.kind(), PermissionDenied | Unsupported);
+            let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(&mut pending, owner)?;
+            let path = directory.join(SSH_CONTROL_OWNER_FILE);
+            let publication = pending
+                .persist_noclobber(&path)
+                .map(drop)
+                .or_else(|failure| {
+                    if unavailable(&failure.error) {
+                        // Some filesystems allow links but reject exclusive rename.
+                        fs::hard_link(failure.file.path(), &path)
+                    } else {
+                        Err(failure.error)
                     }
-                    // Some filesystems allow links but reject exclusive rename.
-                    fs::hard_link(failed.file.path(), path)?;
+                });
+            match publication {
+                Err(error) if directory == run && unavailable(&error) => {
+                    // Keep the original exclusive-create path when neither
+                    // atomic operation is available in the run directory.
+                    // The startup marker protects a live endpoint if this
+                    // write is interrupted.
+                    write_owner_record_directly(directory, |record| {
+                        Ok(serde_json::to_writer(record, owner)?)
+                    })
                 }
-                Ok(())
-            },
-        )
+                outcome => Ok(outcome?),
+            }
+        })
         .context("record owned SSH control socket")
     }
     pub fn failure(&self) -> Option<String> {
@@ -1214,6 +1229,21 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn write_owner_record_directly(
+    directory: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    // Create the exact name exclusively and remove it on a returned write
+    // error. On Unix, keeping the file needs neither rename nor hard links.
+    let mut record = tempfile::Builder::new()
+        .prefix(SSH_CONTROL_OWNER_FILE)
+        .rand_bytes(0)
+        .tempfile_in(directory)?;
+    write(record.as_file_mut())?;
+    record.keep()?;
+    Ok(())
+}
+
 fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -1747,6 +1777,28 @@ mod tests {
         drop(listener);
         stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap();
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn direct_owner_publication_can_retry_after_a_write_error() {
+        let run = tempfile::tempdir().unwrap();
+        let error = write_owner_record_directly(run.path(), |record| {
+            record.write_all(b"{")?;
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        write_owner_record_directly(run.path(), |record| Ok(record.write_all(b"{}")?)).unwrap();
+        assert_eq!(
+            fs::read(run.path().join(SSH_CONTROL_OWNER_FILE)).unwrap(),
+            b"{}"
+        );
     }
 
     #[test]

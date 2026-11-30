@@ -85,12 +85,12 @@ class SshRegressionTests(unittest.TestCase):
                     self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
-    def test_ssh_owner_record_is_published_with_either_atomic_operation(self):
+    def test_ssh_owner_record_publication_preserves_fallbacks(self):
         f = self.f
         url = f.ssh()
         # The probe uses the ordinary run directory. Trace just the probe so
         # the real OpenSSH child can still publish its own control socket.
-        for unavailable in ('link,linkat', 'renameat2'):
+        for unavailable in ('link,linkat', 'renameat2', 'renameat2,link,linkat'):
             with self.subTest(unavailable=unavailable):
                 result = subprocess.run(
                     ['strace', '-e', f'inject={unavailable}:error=EOPNOTSUPP', '-e', f'trace={unavailable}',
