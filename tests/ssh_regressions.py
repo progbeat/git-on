@@ -117,18 +117,30 @@ class SshRegressionTests(unittest.TestCase):
                 self.assertEqual(list(f.root.glob('*/ssh-control')), [])
 
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
-    def test_cleanup_keeps_live_ssh_endpoint_on_metadata_error(self):
+    def test_cleanup_handles_ssh_endpoint_metadata_errors(self):
         f = self.f
-        for unreadable in ('.ssh-master', 'ssh-control'):
-            with self.subTest(unreadable=unreadable):
-                run = f.root / f'run-{unreadable}'
+        cases = (
+            ('.ssh-master', None, False),
+            ('ssh-control', None, False),
+            # A short socket can be renamed to the standard path after startup.
+            ('ssh-control', 'ssh-control', False),
+            ('ssh-control', 'ssh', True),
+        )
+        for index, (unreadable, owned_name, should_clean) in enumerate(cases):
+            with self.subTest(unreadable=unreadable, owned_name=owned_name):
+                run = f.root / f'r{index}'
                 run.mkdir(mode=0o700)
                 (run / f'.git-on-lock-{uuid.uuid4()}').touch(mode=0o600)
-                (run / '.ssh-master').touch()
-                path = run / 'ssh-control'
+                (run / '.ssh-master').write_bytes(b'ssh\n' if owned_name else b'')
+                path = run / (owned_name or 'ssh-control')
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                     listener.bind(str(path))
-                    listener.listen()
+                    if owned_name:
+                        identity = path.stat()
+                        owner = dict(format='git-on-ssh-control-v1', device=identity.st_dev, inode=identity.st_ino)
+                        (run / 'ssh-control-owner').write_text(json.dumps(owner))
+                    if not should_clean:
+                        listener.listen()
                     result = subprocess.run(
                         ['strace', '-P', str(run / unreadable), '-e', 'trace=newfstatat,statx',
                          '-e', 'inject=newfstatat,statx:error=EIO',
@@ -136,9 +148,13 @@ class SshRegressionTests(unittest.TestCase):
                         cwd=f.cwd, env=f.env, capture_output=True, timeout=20,
                     )
                     self.assertIn(b'(INJECTED)', result.stderr)
-                    self.assertEqual(result.returncode, 125, result.stderr)
-                    self.assertIn(b'git-on: Input/output error', result.stderr)
-                    self.assertTrue(path.is_socket())
+                    if should_clean:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse(run.exists())
+                    else:
+                        self.assertEqual(result.returncode, 125, result.stderr)
+                        self.assertIn(b'git-on: Input/output error', result.stderr)
+                        self.assertTrue(path.is_socket())
 
     def shutdown_selected_client_outside_path(self, selection, recovery):
         f = remote.Fixture()

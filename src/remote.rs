@@ -1208,14 +1208,20 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     // Scratch preparation may have stored ownership in the run directory.
     // That record can identify the endpoint even when scratch is inaccessible.
     let external = directory.as_deref().ok().filter(|path| *path != run);
+    let mut lookup_error = None;
     for location in external.into_iter().chain([run]) {
         let Some((identity, value)) = open_record(location).ok().and_then(read_socket_record)
         else {
             continue;
         };
         for path in std::iter::once(socket).chain(alternate) {
-            if !owned_socket(path, &identity)? {
-                continue;
+            match owned_socket(path, &identity) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    lookup_error.get_or_insert(error);
+                    continue;
+                }
             }
             // A matching record with malformed client provenance must retain
             // the run so shutdown can be retried.
@@ -1223,6 +1229,11 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
                 .context("invalid owned SSH recovery record; retain the run for --cleanup")?;
             return stop_owned_connection(path, &owner);
         }
+    }
+    // Either name can identify the owned socket. Retain the run if a lookup
+    // failed and no record could identify it through another path.
+    if let Some(error) = lookup_error {
+        return Err(error.into());
     }
     // Preserve the run when scratch could not be inspected and no record
     // established ownership.

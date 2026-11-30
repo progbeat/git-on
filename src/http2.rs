@@ -535,10 +535,7 @@ impl Client {
             };
             // Entry processing can fail before curl has seen the end of the pack.
             if let Some(result) = decoder.result() {
-                stopped.push((
-                    token,
-                    result.and_then(|_| bail!("Git pack decoder finished before its response")),
-                ));
+                stopped.push((token, result));
             } else if decoder.resume() {
                 if let Err(error) = handle.unpause_write() {
                     resume_errors.push((token, error));
