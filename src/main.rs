@@ -859,13 +859,14 @@ fn execute(invoked: Instant, run: cli::RunArgs<'_>) -> Result<ExitStatus> {
             );
         }
         ensure_unmounted(&dir)?;
+        // Release the completed SSH startup marker using its known socket path.
+        drop(observed.take());
         // Also cover errors before an observed Snapshot could be returned.
         git_on::remote::stop_connection(&dir.join("ssh-control"))?;
         recovery::cleanup_native_files(&dir, &id)?;
         #[cfg(target_os = "macos")]
         git_on::platform::cleanup_nfs_socket(&id)?;
         git_on::materialize::prepare_cleanup(&dir.join("mount"))?;
-        drop(observed.take());
         remove_run(&dir, &marker, false, || drop(held_lock))
     })();
 

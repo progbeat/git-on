@@ -2573,6 +2573,32 @@ print('delta payload verified')
             self.assertEqual(result.stdout, b'expected\n')
             self.assertEqual(list(runtime.iterdir()), [])
 
+    @unittest.skipUnless(OPTIONS.require_fuse or OPTIONS.require_nfs, 'requires a native mount')
+    def test_ssh_mount_cleanup_ignores_unused_control_path(self):
+        f = self.f
+        backend = 'nfs' if OPTIONS.require_nfs else 'fuse'
+        process = subprocess.Popen(
+            [str(OPTIONS.binary.resolve()), f.ssh(), 'HEAD', f'--backend={backend}', '--',
+             sys.executable, '-c', 'from pathlib import Path; print(Path.cwd().parent, flush=True); input()'],
+            cwd=f.cwd, env=dict(f.env, TMPDIR=str(f.root)), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        f.children.append(process)
+        self.assertTrue(select.select([process.stdout], [], [], 20)[0], 'mounted command did not start')
+        started = process.stdout.readline()
+        self.assertTrue(started, 'mounted command exited before reporting its directory')
+        directory = Path(os.fsdecode(started.rstrip(b'\n')))
+        used, unused = directory / 'ssh-control', directory / 'ssh'
+        if unused.is_socket():
+            used, unused = unused, used
+        self.assertTrue(used.is_socket())
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(unused))
+            listener.listen()
+            _, stderr = process.communicate(input=b'\n', timeout=20)
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertFalse(directory.exists())
+
     def test_real_mount_remote_active_cleanup_and_sigkill_stale_recovery(self):
         if not OPTIONS.require_fuse: self.skipTest('real FUSE explicitly required in CI')
         f=self.f; url=f.ssh(); ready=f.root/'remote-ready'
