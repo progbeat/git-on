@@ -61,6 +61,12 @@ class SshRegressionTests(unittest.TestCase):
         f = self.f
         url = f.ssh()
         f.env['GIT_SSH_COMMAND'] += ' -o ConnectTimeout=2'
+        wrapper = f.root / 'ssh-control-file-fixture'
+        # Some OpenSSH versions remove non-socket files while trying to
+        # multiplex. Keep the conflicting file present for Git-on's cleanup.
+        wrapper.write_text('#!/bin/sh\n[ ! -f "$GIT_ON_SSH_CONTROL_PATH" ] || exit 1\nexec ssh "$@"\n')
+        wrapper.chmod(0o700)
+        control_file_command = shlex.quote(str(wrapper)) + f.env['GIT_SSH_COMMAND'][3:]
         endpoint = urlsplit(url)
         with socket.socket() as unavailable:
             # Reserve the port without serving SSH so it cannot be reused by another listener.
@@ -71,12 +77,17 @@ class SshRegressionTests(unittest.TestCase):
             for initial, args, diagnostic in (
                 ('connection', ['--retry-after', first], connection_error),
                 ('unused-short-name', ['--retry-after', first, '--unused-short-socket-name'], connection_error),
+                ('control-file', ['--retry-control-file'],
+                 rb'first load: .*owned SSH control path is not a socket'),
                 ('publication', ['--retry-owner-conflict'], rb'first load: .*record owned SSH control socket:.*File exists'),
             ):
                 with self.subTest(initial=initial):
+                    env = dict(f.env, TMPDIR='/tmp')
+                    if initial == 'control-file':
+                        env['GIT_SSH_COMMAND'] = control_file_command
                     result = subprocess.run(
                         [str(remote.OPTIONS.probe.resolve()), url, 'HEAD', *args],
-                        cwd=f.cwd, env=dict(f.env, TMPDIR='/tmp'),
+                        cwd=f.cwd, env=env,
                         input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
                     )
                     self.assertRegex(result.stderr, diagnostic)
@@ -90,14 +101,18 @@ class SshRegressionTests(unittest.TestCase):
         url = f.ssh()
         # The probe uses the ordinary run directory. Trace just the probe so
         # the real OpenSSH child can still publish its own control socket.
-        for unavailable in ('link,linkat', 'renameat2', 'renameat2,link,linkat'):
+        for unavailable in ('renameat2', 'renameat2,link,linkat'):
             with self.subTest(unavailable=unavailable):
                 result = subprocess.run(
-                    ['strace', '-e', f'inject={unavailable}:error=EOPNOTSUPP', '-e', f'trace={unavailable}',
+                    ['strace', '-e', f'inject={unavailable}:error=EOPNOTSUPP', '-e', 'trace=renameat2,link,linkat',
                      str(remote.OPTIONS.probe.resolve()), url, 'HEAD', '--metrics-only'],
                     cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex(result.stderr, rb'\brenameat2\(.*\(INJECTED\)')
+                link_result = rb'\blink(?:at)?\(.*= '
+                self.assertRegex(result.stderr, link_result + (
+                    rb'0\b' if unavailable == 'renameat2' else rb'.*\(INJECTED\)'))
                 rows = [json.loads(line) for line in result.stdout.splitlines()]
                 self.assertEqual([row['data'] for row in rows if 'data' in row], ['expected\n'])
                 self.assertEqual(list(f.root.glob('*/ssh-control')), [])

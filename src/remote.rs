@@ -1171,9 +1171,10 @@ impl Drop for Remote {
             let _drawing = crate::terminal_ui::native_terminal_lease(true);
             eprintln!("git-on: owned remote transport shutdown failed: {error:#}");
         } else if self.registered_ssh_start
-            && self.socket.as_ref().is_some_and(|socket| {
-                fs::symlink_metadata(socket)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && self.socket.as_deref().is_some_and(|socket| {
+                metadata_if_present(socket).is_ok_and(|metadata| {
+                    metadata.is_none_or(|entry| !entry.file_type().is_socket())
+                })
             })
         {
             // After shutdown there is no endpoint to recover. Release our
@@ -1187,7 +1188,7 @@ impl Drop for Remote {
 /// The standard socket path also recognizes the short name through its recorded identity.
 pub fn stop_connection(socket: &Path) -> Result<()> {
     let run = socket.parent().unwrap();
-    let directory = crate::recovery::recovery_files(run)?;
+    let directory = crate::recovery::recovery_files(run);
     let open_record = |directory: &Path| {
         OpenOptions::new()
             .read(true)
@@ -1198,8 +1199,9 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     let alternate =
         (socket.file_name() == Some(OsStr::new(SSH_CONTROL_SOCKET))).then_some(short.as_path());
     // Scratch preparation may have stored ownership in the run directory.
-    let locations = std::iter::once(directory.as_path()).chain((directory != run).then_some(run));
-    for location in locations {
+    // That record can identify the endpoint even when scratch is inaccessible.
+    let external = directory.as_deref().ok().filter(|path| *path != run);
+    for location in external.into_iter().chain([run]) {
         let Some((identity, value)) = open_record(location).ok().and_then(read_socket_record)
         else {
             continue;
@@ -1215,6 +1217,9 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
             return stop_owned_connection(path, &owner);
         }
     }
+    // Preserve the run when scratch could not be inspected and no record
+    // established ownership.
+    directory?;
     // A missing or stale record cannot identify an endpoint from this start.
     if metadata_if_present(&run.join(SSH_MASTER_MARKER))?
         .is_some_and(|metadata| metadata.is_file() && metadata.len() == 0)
@@ -1766,24 +1771,42 @@ mod tests {
 
     #[test]
     fn recovery_matches_the_short_control_socket_by_identity() {
-        let run = tempfile::tempdir_in("/tmp").unwrap();
-        let socket = run.path().join(SHORT_SSH_CONTROL_SOCKET);
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let metadata = fs::symlink_metadata(&socket).unwrap();
-        fs::write(
-            run.path().join(SSH_CONTROL_OWNER_FILE),
-            serde_json::to_vec(&SocketOwner {
-                format: "git-on-ssh-control-v1".into(),
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                client: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        drop(listener);
-        stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap();
-        assert!(!socket.exists());
+        for unavailable_scratch in [false, true] {
+            let run = tempfile::tempdir_in("/tmp").unwrap();
+            if unavailable_scratch {
+                let id = uuid::Uuid::new_v4().to_string();
+                File::create(crate::recovery::run_lock(run.path(), &id)).unwrap();
+                let parent = run.path().join("former-scratch-parent");
+                File::create(&parent).unwrap();
+                std::os::unix::fs::symlink(
+                    parent.join(format!("git-on-ssh-{id}")),
+                    run.path().join(".ssh-recovery"),
+                )
+                .unwrap();
+                let error = stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::NotADirectory
+                );
+            }
+            let socket = run.path().join(SHORT_SSH_CONTROL_SOCKET);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let metadata = fs::symlink_metadata(&socket).unwrap();
+            fs::write(
+                run.path().join(SSH_CONTROL_OWNER_FILE),
+                serde_json::to_vec(&SocketOwner {
+                    format: "git-on-ssh-control-v1".into(),
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    client: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            drop(listener);
+            stop_connection(&run.path().join(SSH_CONTROL_SOCKET)).unwrap();
+            assert!(!socket.exists());
+        }
     }
 
     #[test]
