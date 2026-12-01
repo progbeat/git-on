@@ -799,8 +799,9 @@ impl Snapshot {
         }
         Ok(())
     }
+    /// Stop transport and report when SSH recovery is still needed.
     pub fn stop_remote_transport(&self) -> Result<()> {
-        self.stop_remote_transport_for_cleanup(false).map(|_| ())
+        crate::remote::require_confirmed_shutdown(self.stop_remote_transport_for_cleanup(false)?)
     }
 
     /// Stop the live transport and report whether SSH recovery is still needed.

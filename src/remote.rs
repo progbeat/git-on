@@ -21,10 +21,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -69,6 +66,12 @@ fn register_ssh_master_start(run: &Path, socket: &Path) -> Result<File> {
 struct LibrarySshStart {
     file: File,
     created: bool,
+}
+
+#[derive(Default)]
+struct SshShutdown {
+    confirmed: bool,
+    library_record: Option<File>,
 }
 
 fn lock_library_ssh_start(run: &Path, socket: &Path) -> Result<LibrarySshStart> {
@@ -248,8 +251,7 @@ pub struct Remote {
     socket_owner: Option<SocketOwner>,
     ssh_start_marker: Option<File>,
     library_start_lock: Option<LibrarySshStart>,
-    library_owner_record: Option<File>,
-    library_shutdown_complete: AtomicBool,
+    ssh_shutdown: Mutex<SshShutdown>,
     ssh: Option<OsString>,
     ssh_directory: PathBuf,
     failed: Option<String>,
@@ -553,8 +555,7 @@ impl Remote {
             socket_owner: None,
             ssh_start_marker: None,
             library_start_lock: None,
-            library_owner_record: None,
-            library_shutdown_complete: AtomicBool::new(false),
+            ssh_shutdown: Mutex::default(),
             ssh,
             ssh_directory,
             failed: None,
@@ -1157,16 +1158,20 @@ impl Remote {
     }
 
     pub fn stop_transport(&self) -> Result<()> {
-        self.stop_transport_for_cleanup(false).map(|_| ())
+        require_confirmed_shutdown(self.stop_transport_for_cleanup(false)?)
     }
 
     pub(crate) fn stop_transport_for_cleanup(&self, check_alternate: bool) -> Result<bool> {
         self.stop_demand_channels()?;
-        if self.library_shutdown_complete.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) {
-            let alternate = (check_alternate || self.library_owner_record.is_some())
+        let mut shutdown = self
+            .ssh_shutdown
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SSH shutdown lock poisoned"))?;
+        if !shutdown.confirmed {
+            let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) else {
+                return Ok(false);
+            };
+            let alternate = (check_alternate || shutdown.library_record.is_some())
                 .then(|| alternate_ssh_control_path(socket));
             let mut lookup_error = None;
             let stopped = stop_owned_paths(
@@ -1182,12 +1187,12 @@ impl Remote {
                 // An absent path does not establish that a detached master exited.
                 return Ok(true);
             }
-            if let Some(record) = &self.library_owner_record {
-                remove_owned_file(&self.run.join(SSH_CONTROL_OWNER_FILE), record)
-                    .context("remove owned SSH recovery record")?;
-                self.library_shutdown_complete
-                    .store(true, Ordering::Relaxed);
-            }
+            shutdown.confirmed = true;
+        }
+        if let Some(record) = &shutdown.library_record {
+            remove_owned_file(&self.run.join(SSH_CONTROL_OWNER_FILE), record)
+                .context("remove owned SSH recovery record")?;
+            shutdown.library_record = None;
         }
         Ok(false)
     }
@@ -1258,7 +1263,10 @@ impl Remote {
         })
         .context("record owned SSH control socket")?;
         if self.run_id.is_none() {
-            self.library_owner_record = Some(record);
+            self.ssh_shutdown = Mutex::new(SshShutdown {
+                confirmed: false,
+                library_record: Some(record),
+            });
         }
         Ok(())
     }
@@ -1347,6 +1355,15 @@ impl Drop for Remote {
         }
     }
 }
+
+pub(crate) fn require_confirmed_shutdown(recovery_needed: bool) -> Result<()> {
+    anyhow::ensure!(
+        !recovery_needed,
+        "could not confirm SSH master shutdown, recovery state retained"
+    );
+    Ok(())
+}
+
 /// Stop only the control connection in a validated run's private directory.
 /// Recovery callers must validate and lock that run before invoking this.
 /// Runs with older markers can still match either socket name by recorded identity.
@@ -1485,9 +1502,11 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     }
 }
 fn same_file(path: &Path, file: &File) -> std::io::Result<bool> {
+    let Some(entry) = metadata_if_present(path)? else {
+        return Ok(false);
+    };
     let opened = file.metadata()?;
-    Ok(metadata_if_present(path)?
-        .is_some_and(|entry| entry.dev() == opened.dev() && entry.ino() == opened.ino()))
+    Ok(entry.dev() == opened.dev() && entry.ino() == opened.ino())
 }
 fn remove_owned_file(path: &Path, file: &File) -> std::io::Result<()> {
     if same_file(path, file)? {
@@ -2142,7 +2161,7 @@ mod tests {
         let run = tempfile::tempdir_in("/tmp").unwrap();
         let selected = run.path().join(SSH_CONTROL_SOCKET);
         let alternate = run.path().join(SHORT_SSH_CONTROL_SOCKET);
-        let listener = std::os::unix::net::UnixListener::bind(&alternate).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&alternate).unwrap();
         let metadata = fs::symlink_metadata(&alternate).unwrap();
         let mut marker = register_ssh_master_start(run.path(), &selected).unwrap();
         serde_json::to_writer(&mut marker, &[metadata.dev(), metadata.ino()]).unwrap();
@@ -2151,8 +2170,6 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unavailable for a live control socket"));
-        drop(listener);
-        stop_connection(&selected).unwrap();
     }
 
     #[test]
