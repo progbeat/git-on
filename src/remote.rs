@@ -21,7 +21,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -44,7 +47,15 @@ fn ssh_control_path(run: &Path) -> PathBuf {
     }
 }
 
-fn register_ssh_master_start(run: &Path, socket: &Path) -> Result<()> {
+fn alternate_ssh_control_path(socket: &Path) -> PathBuf {
+    socket.with_file_name(if socket.ends_with(SHORT_SSH_CONTROL_SOCKET) {
+        SSH_CONTROL_SOCKET
+    } else {
+        SHORT_SSH_CONTROL_SOCKET
+    })
+}
+
+fn register_ssh_master_start(run: &Path, socket: &Path) -> Result<File> {
     let name = socket
         .file_name()
         .and_then(OsStr::to_str)
@@ -53,6 +64,63 @@ fn register_ssh_master_start(run: &Path, socket: &Path) -> Result<()> {
         Ok(writeln!(marker, "{name}")?)
     })
     .context("register SSH master startup")
+}
+
+struct LibrarySshStart {
+    file: File,
+    created: bool,
+}
+
+fn lock_library_ssh_start(run: &Path, socket: &Path) -> Result<LibrarySshStart> {
+    let path = run.join(SSH_MASTER_MARKER);
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (mut lock, created) = match options.create_new(true).open(&path) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            (options.create_new(false).open(&path)?, false)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(lock.metadata()?.is_file(), "invalid SSH startup lock");
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock library SSH run");
+    }
+    // A caller can open the inode just before the previous owner unlinks it.
+    // Reserve only the inode that is still published at the lock path.
+    anyhow::ensure!(same_file(&path, &lock)?, "SSH startup lock was replaced");
+    let name = socket
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("missing SSH control socket name")?;
+    let marker = format!("{name}\ngit-on-library-ssh-v1\n");
+    if created {
+        if let Err(error) = lock.write_all(marker.as_bytes()) {
+            remove_owned_file(&path, &lock).with_context(|| {
+                format!("remove incomplete SSH startup marker after write failed: {error}")
+            })?;
+            return Err(error).context("write SSH startup marker");
+        }
+    } else {
+        let mut existing = Vec::new();
+        (&mut lock)
+            .take((marker.len() + 1) as u64)
+            .read_to_end(&mut existing)?;
+        // An empty lock can be left by an interruption before the first write.
+        // Preserve any file that was already present, including reused locks.
+        anyhow::ensure!(
+            existing.is_empty() || existing == marker.as_bytes(),
+            "SSH startup marker already exists"
+        );
+    }
+    Ok(LibrarySshStart {
+        file: lock,
+        created,
+    })
 }
 
 fn require_native_git(cwd: &Path) -> Result<()> {
@@ -178,7 +246,10 @@ pub struct Remote {
     demand_url: OsString,
     socket: Option<PathBuf>,
     socket_owner: Option<SocketOwner>,
-    registered_ssh_start: bool,
+    ssh_start_marker: Option<File>,
+    library_start_lock: Option<LibrarySshStart>,
+    library_owner_record: Option<File>,
+    library_shutdown_complete: AtomicBool,
     ssh: Option<OsString>,
     ssh_directory: PathBuf,
     failed: Option<String>,
@@ -480,7 +551,10 @@ impl Remote {
             demand_url: url,
             socket,
             socket_owner: None,
-            registered_ssh_start: false,
+            ssh_start_marker: None,
+            library_start_lock: None,
+            library_owner_record: None,
+            library_shutdown_complete: AtomicBool::new(false),
             ssh,
             ssh_directory,
             failed: None,
@@ -810,11 +884,40 @@ impl Remote {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "/bin/false")
             .env("SSH_ASKPASS", "/bin/false");
-        // Identify runs that started a master even if its ownership record or
-        // the link to external scratch is unavailable during recovery.
         let socket = self.socket.as_deref().context("no SSH control socket")?;
-        register_ssh_master_start(&self.run, socket)?;
-        self.registered_ssh_start = true;
+        if self.run_id.is_some() {
+            self.ssh_start_marker = Some(register_ssh_master_start(&self.run, socket)?);
+        } else {
+            let lock = lock_library_ssh_start(&self.run, socket)?;
+            let recovering = !lock.created;
+            self.library_start_lock = Some(lock);
+            // A crash releases the lock. Require any still-published owner or
+            // live endpoint to be recovered before launching another master.
+            if metadata_if_present(&self.run.join(SSH_CONTROL_OWNER_FILE))?.is_some() {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+                    .context("record owned SSH control socket");
+            }
+            if let Some(metadata) = metadata_if_present(socket)? {
+                anyhow::ensure!(
+                    metadata.file_type().is_socket(),
+                    "owned SSH control path is not a socket"
+                );
+                anyhow::ensure!(
+                    endpoint_absent(socket)?,
+                    "SSH control socket is already live"
+                );
+            }
+            if recovering {
+                // The previous start may have stopped before recording ownership.
+                let other = alternate_ssh_control_path(socket);
+                if metadata_if_present(&other)?.is_some_and(|entry| entry.file_type().is_socket()) {
+                    anyhow::ensure!(
+                        endpoint_absent(&other)?,
+                        "alternate SSH control socket is already live"
+                    );
+                }
+            }
+        }
         let mut candidates = vec![transport::StartingSession::spawn_foreground(command)?];
         let mut connection = None;
         let session = (|| -> Result<_> {
@@ -1059,28 +1162,32 @@ impl Remote {
 
     pub(crate) fn stop_transport_for_cleanup(&self, check_alternate: bool) -> Result<bool> {
         self.stop_demand_channels()?;
+        if self.library_shutdown_complete.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         if let (Some(socket), Some(owner)) = (&self.socket, &self.socket_owner) {
-            let alternate = check_alternate.then(|| {
-                let alternate = if socket.ends_with(SHORT_SSH_CONTROL_SOCKET) {
-                    SSH_CONTROL_SOCKET
-                } else {
-                    SHORT_SSH_CONTROL_SOCKET
-                };
-                socket.with_file_name(alternate)
-            });
+            let alternate = (check_alternate || self.library_owner_record.is_some())
+                .then(|| alternate_ssh_control_path(socket));
             let mut lookup_error = None;
-            if stop_owned_paths(
+            let stopped = stop_owned_paths(
                 [Some(socket.as_path()), alternate.as_deref()],
                 owner,
                 &mut lookup_error,
                 |path| stop_matched_connection(path, owner),
-            )? {
-                return Ok(false);
+            )?;
+            if !stopped {
+                if let Some(error) = lookup_error {
+                    return Err(error.into());
+                }
+                // An absent path does not establish that a detached master exited.
+                return Ok(true);
             }
-            if let Some(error) = lookup_error {
-                return Err(error.into());
+            if let Some(record) = &self.library_owner_record {
+                remove_owned_file(&self.run.join(SSH_CONTROL_OWNER_FILE), record)
+                    .context("remove owned SSH recovery record")?;
+                self.library_shutdown_complete
+                    .store(true, Ordering::Relaxed);
             }
-            return Ok(true);
         }
         Ok(false)
     }
@@ -1110,8 +1217,16 @@ impl Remote {
             client: Some(client.clone()),
         };
         let owner = self.socket_owner.insert(owner);
+        if let Some(mut marker) = self.ssh_start_marker.take() {
+            // Keep enough identity in the run to recognize a moved endpoint
+            // even if its full ownership record is unavailable to cleanup.
+            let identity = serde_json::to_vec(&[owner.device, owner.inode])?;
+            // The full record can still be written when this filesystem
+            // cannot extend the marker.
+            let _ = marker.write_all(&identity);
+        }
         let run = socket.parent().unwrap();
-        with_temporary_files(run, self.run_id.as_deref(), Scratch::Ssh, |directory| {
+        let record = with_temporary_files(run, self.run_id.as_deref(), Scratch::Ssh, |directory| {
             use std::io::ErrorKind::{PermissionDenied, Unsupported};
 
             let unavailable =
@@ -1119,17 +1234,15 @@ impl Remote {
             let mut pending = tempfile::NamedTempFile::new_in(directory)?;
             serde_json::to_writer(&mut pending, owner)?;
             let path = directory.join(SSH_CONTROL_OWNER_FILE);
-            let publication = pending
-                .persist_noclobber(&path)
-                .map(drop)
-                .or_else(|failure| {
-                    if unavailable(&failure.error) {
-                        // Some filesystems allow links but reject exclusive rename.
-                        fs::hard_link(failure.file.path(), &path)
-                    } else {
-                        Err(failure.error)
-                    }
-                });
+            let publication = pending.persist_noclobber(&path).or_else(|failure| {
+                if unavailable(&failure.error) {
+                    // Some filesystems allow links but reject exclusive rename.
+                    fs::hard_link(failure.file.path(), &path)?;
+                    Ok(failure.file.into_file())
+                } else {
+                    Err(failure.error)
+                }
+            });
             match publication {
                 Err(error) if directory == run && unavailable(&error) => {
                     // Keep the original exclusive-create path when neither
@@ -1143,7 +1256,11 @@ impl Remote {
                 outcome => Ok(outcome?),
             }
         })
-        .context("record owned SSH control socket")
+        .context("record owned SSH control socket")?;
+        if self.run_id.is_none() {
+            self.library_owner_record = Some(record);
+        }
+        Ok(())
     }
     pub fn failure(&self) -> Option<String> {
         self.failed
@@ -1207,19 +1324,26 @@ impl Remote {
 }
 impl Drop for Remote {
     fn drop(&mut self) {
-        if let Err(error) = self.stop_transport() {
-            let _drawing = crate::terminal_ui::native_terminal_lease(true);
-            eprintln!("git-on: owned remote transport shutdown failed: {error:#}");
-        } else if self.registered_ssh_start
-            && self.socket.as_deref().is_some_and(|socket| {
-                metadata_if_present(socket).is_ok_and(|metadata| {
-                    metadata.is_none_or(|entry| !entry.file_type().is_socket())
+        let recovery_needed = match self.stop_transport_for_cleanup(false) {
+            Ok(recovery_needed) => recovery_needed,
+            Err(error) => {
+                let _drawing = crate::terminal_ui::native_terminal_lease(true);
+                eprintln!("git-on: owned remote transport shutdown failed: {error:#}");
+                true
+            }
+        };
+        if let Some(lock) = self.library_start_lock.as_ref().filter(|lock| {
+            lock.created
+                && !recovery_needed
+                && self.socket.as_deref().is_some_and(|socket| {
+                    metadata_if_present(socket).is_ok_and(|metadata| {
+                        metadata.is_none_or(|entry| !entry.file_type().is_socket())
+                    })
                 })
-            })
-        {
-            // After shutdown there is no endpoint to recover. Release our
-            // marker so library callers can retry in the same run directory.
-            let _ = fs::remove_file(self.run.join(SSH_MASTER_MARKER));
+        }) {
+            if let Err(error) = remove_owned_file(&self.run.join(SSH_MASTER_MARKER), &lock.file) {
+                eprintln!("git-on: failed to remove SSH startup lock: {error:#}");
+            }
         }
     }
 }
@@ -1270,19 +1394,32 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     // Preserve the run when scratch could not be inspected and no record
     // established ownership.
     directory?;
-    // The startup marker narrows the liveness check when no owner matched.
-    // A verified device/inode match can still identify a renamed socket.
+    // When the full record is missing, check the selected path conservatively.
+    // Only a recorded device/inode match makes the other name relevant.
     if let Some(marker) = read_ssh_start_marker(run)? {
         let standard = run.join(SSH_CONTROL_SOCKET);
-        let paths = match marker.as_slice() {
-            b"ssh-control\n" => [Some(standard.as_path()), None],
-            b"ssh\n" => [Some(short.as_path()), None],
-            // Legacy empty markers and interrupted writes lack an exact name.
-            _ => [Some(socket), Some(short.as_path())],
+        let mut fields = marker.splitn(2, |byte| *byte == b'\n');
+        let name = fields.next().unwrap_or_default();
+        let identity_bytes = fields.next();
+        let selection = match (name, identity_bytes) {
+            (b"ssh-control", Some(_)) => Some((standard.as_path(), short.as_path())),
+            (b"ssh", Some(_)) => Some((short.as_path(), standard.as_path())),
+            _ => None,
         };
-        for path in paths.into_iter().flatten() {
-            if metadata_if_present(path)?.is_some_and(|metadata| metadata.file_type().is_socket())
-                && !endpoint_absent(path)?
+        let identity =
+            identity_bytes.and_then(|bytes| serde_json::from_slice::<[u64; 2]>(bytes).ok());
+        let paths = match selection {
+            Some((selected, other)) => {
+                [Some((selected, None)), identity.map(|id| (other, Some(id)))]
+            }
+            // Legacy empty markers and interrupted name writes lack an exact name.
+            None => [Some((socket, None)), Some((short.as_path(), None))],
+        };
+        for (path, expected) in paths.into_iter().flatten() {
+            if metadata_if_present(path)?.is_some_and(|metadata| {
+                metadata.file_type().is_socket()
+                    && expected.is_none_or(|id| id == [metadata.dev(), metadata.ino()])
+            }) && !endpoint_absent(path)?
             {
                 bail!("SSH ownership record is unavailable for a live control socket");
             }
@@ -1303,7 +1440,8 @@ fn read_ssh_start_marker(run: &Path) -> std::io::Result<Option<Vec<u8>>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?
-        .take((SSH_CONTROL_SOCKET.len() + 2) as u64)
+        // A socket name plus two JSON-encoded u64 values takes at most 55 bytes.
+        .take(64)
         .read_to_end(&mut name)?;
     Ok(Some(name))
 }
@@ -1311,7 +1449,7 @@ fn write_recovery_record_directly(
     directory: &Path,
     name: &str,
     write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
+) -> Result<File> {
     // Create the exact name exclusively and remove it on a returned write
     // error. On Unix, keeping the file needs neither rename nor hard links.
     let mut record = tempfile::Builder::new()
@@ -1319,8 +1457,7 @@ fn write_recovery_record_directly(
         .rand_bytes(0)
         .tempfile_in(directory)?;
     write(record.as_file_mut())?;
-    record.keep()?;
-    Ok(())
+    Ok(record.keep()?.0)
 }
 
 fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
@@ -1345,6 +1482,21 @@ fn metadata_if_present(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+fn same_file(path: &Path, file: &File) -> std::io::Result<bool> {
+    let opened = file.metadata()?;
+    Ok(metadata_if_present(path)?
+        .is_some_and(|entry| entry.dev() == opened.dev() && entry.ino() == opened.ino()))
+}
+fn remove_owned_file(path: &Path, file: &File) -> std::io::Result<()> {
+    if same_file(path, file)? {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    } else {
+        Ok(())
     }
 }
 fn owned_socket(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
@@ -1957,6 +2109,50 @@ mod tests {
             fs::read(run.path().join(SSH_CONTROL_OWNER_FILE)).unwrap(),
             b"{}"
         );
+    }
+
+    #[test]
+    fn library_ssh_start_is_exclusive_until_the_lock_is_released() {
+        let run = tempfile::tempdir().unwrap();
+        let socket = run.path().join(SSH_CONTROL_SOCKET);
+        let lock = lock_library_ssh_start(run.path(), &socket).unwrap();
+        assert!(lock_library_ssh_start(run.path(), &socket).is_err());
+        assert_eq!(
+            unsafe { libc::flock(lock.file.as_raw_fd(), libc::LOCK_UN) },
+            0
+        );
+        drop(lock);
+        assert!(run.path().join(SSH_MASTER_MARKER).is_file());
+        let existing = lock_library_ssh_start(run.path(), &socket).unwrap();
+        assert!(!existing.created);
+    }
+
+    #[test]
+    fn library_ssh_start_preserves_an_existing_file() {
+        let run = tempfile::tempdir().unwrap();
+        let marker = run.path().join(SSH_MASTER_MARKER);
+        fs::write(&marker, b"existing file").unwrap();
+        let socket = run.path().join(SSH_CONTROL_SOCKET);
+        assert!(lock_library_ssh_start(run.path(), &socket).is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"existing file");
+    }
+
+    #[test]
+    fn recovery_checks_the_startup_identity_at_the_alternate_name() {
+        let run = tempfile::tempdir_in("/tmp").unwrap();
+        let selected = run.path().join(SSH_CONTROL_SOCKET);
+        let alternate = run.path().join(SHORT_SSH_CONTROL_SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&alternate).unwrap();
+        let metadata = fs::symlink_metadata(&alternate).unwrap();
+        let mut marker = register_ssh_master_start(run.path(), &selected).unwrap();
+        serde_json::to_writer(&mut marker, &[metadata.dev(), metadata.ino()]).unwrap();
+
+        let error = stop_connection(&selected).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unavailable for a live control socket"));
+        drop(listener);
+        stop_connection(&selected).unwrap();
     }
 
     #[test]

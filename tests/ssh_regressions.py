@@ -94,6 +94,18 @@ class SshRegressionTests(unittest.TestCase):
                     report = [json.loads(line) for line in result.stdout.splitlines()]
                     self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
 
+    def test_missing_ssh_branch_can_retry_in_the_same_run_directory(self):
+        f = self.f
+        result = subprocess.run(
+            [str(remote.OPTIONS.probe.resolve()), f.ssh(), 'HEAD', '--retry-revision', 'missing-branch'],
+            cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+        )
+        self.assertIn(b'first load: OpenSSH could not select a revision', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
+        self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 2)
+
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
     def test_ssh_owner_record_publication_preserves_fallbacks(self):
         f = self.f

@@ -9,7 +9,7 @@
   directory as a fallback. Normal SSH shutdown uses the live snapshot's
   ownership state. Stale cleanup uses the recorded control socket name and
   still recognizes older runs.
-- Library callers can retry SSH startup in the same directory after a failed
-  connection or after clearing an ownership-record conflict. Library loads
-  use their supplied temporary directory directly, including for index
-  revisions with a searchable parent that cannot be listed.
+- Library callers can retry in the same directory after an SSH connection or
+  revision selection failure that shuts down cleanly. Library loads use their
+  supplied temporary directory directly, including for index revisions with
+  a searchable parent that cannot be listed.

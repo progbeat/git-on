@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     let revision = args.get(1).context("revision required")?;
     let run = tempfile::tempdir()?;
     let cwd = env::current_dir()?;
-    let load = |source: &OsStr| {
+    let load = |source: &OsStr, revision: &OsStr| {
         Snapshot::load_source(
             &cwd,
             (source != "local").then_some(source),
@@ -53,13 +53,20 @@ fn main() -> Result<()> {
     if args.iter().any(|arg| arg == "--unused-short-socket-name") {
         std::fs::write(run.path().join("ssh"), b"unrelated file")?;
     }
+    let initial_revision = args[2..]
+        .windows(2)
+        .find(|pair| pair[0] == "--retry-revision")
+        .map(|pair| pair[1].as_os_str());
     let initial = args[2..]
         .windows(2)
         .find(|pair| pair[0] == "--retry-after")
         .map(|pair| pair[1].as_os_str())
-        .or_else(|| conflict.as_ref().map(|_| source.as_os_str()));
+        .or_else(|| {
+            (conflict.is_some() || initial_revision.is_some()).then_some(source.as_os_str())
+        });
     if let Some(initial) = initial {
-        let error = load(initial).expect_err("the initial load must fail");
+        let error = load(initial, initial_revision.unwrap_or(revision))
+            .expect_err("the initial load must fail");
         eprintln!("first load: {error:#}");
     }
     if let Some(path) = &conflict {
@@ -69,7 +76,7 @@ fn main() -> Result<()> {
         );
         std::fs::remove_file(path)?;
     }
-    let loaded = load(source);
+    let loaded = load(source, revision);
     let snapshot = match loaded {
         Ok(snapshot) => snapshot,
         Err(error) => {
