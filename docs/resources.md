@@ -66,10 +66,10 @@ streams, keeping active decoder state in memory. Empty lock and group
 ownership entries identify the runtime directories. Links in the private run
 locate external Git scratch and SSH ownership records for `--cleanup`.
 The CLI's SSH startup marker records the selected control socket name and
-stores its device and inode when possible. If the ownership record
-is unavailable, cleanup retains the run when the selected endpoint is live or
-the recorded endpoint is live under the alternate name. An older empty
-marker can refer to either name.
+stores its device and inode when possible. If the ownership record is
+unavailable, cleanup checks the saved socket identity at either name. A
+name-only marker keeps the check at the selected name. An older empty marker
+can refer to either name.
 
 For registered CLI runs, native index revision resolution, private repositories
 for remote signature verification, and SSH recovery try an existing writable

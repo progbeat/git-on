@@ -106,6 +106,21 @@ class SshRegressionTests(unittest.TestCase):
         self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
         self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 2)
 
+    def test_library_shutdown_after_master_exits(self):
+        f = self.f
+        process = f.probe(f.ssh())
+        f.line(process)
+        control = next(path for name in ('ssh-control', 'ssh')
+                       for path in f.root.glob(f'*/{name}') if path.is_socket())
+        remote.run(['ssh', '-F', os.devnull, '-S', control, '-O', 'exit', 'git-on-control'],
+                   env=f.env, timeout=5)
+        deadline = time.monotonic() + 5
+        while control.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(control.exists())
+        f.finish(process)
+        self.assertFalse(control.parent.exists())
+
     @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
     def test_ssh_owner_record_publication_preserves_fallbacks(self):
         f = self.f

@@ -966,7 +966,7 @@ fn run_captured(
     };
     drop(command);
     let _operation = crate::terminal_ui::NativeOperation::new(child.id());
-    let wakeup = ChildExitWakeup::new(child.id());
+    let wakeup = ProcessExitWakeup::new(child.id());
     let outcome = loop {
         match crate::terminal_ui::try_wait(&mut child) {
             Ok(Some(status)) => break Ok(status),
@@ -1155,12 +1155,12 @@ impl<'a> NativeInput<'a> {
 /// Exit notification removes the artificial polling floor for short native
 /// operations. Cancellation/TTY checks keep the same maximum polling interval.
 /// Unsupported kernels or descriptor pressure retain the existing fallback.
-struct ChildExitWakeup {
+pub(crate) struct ProcessExitWakeup {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fd: Option<std::os::fd::OwnedFd>,
 }
-impl ChildExitWakeup {
-    fn new(pid: u32) -> Self {
+impl ProcessExitWakeup {
+    pub(crate) fn new(pid: u32) -> Self {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::FromRawFd;
@@ -1200,11 +1200,31 @@ impl ChildExitWakeup {
             Self {}
         }
     }
-    fn wait(&self, duration: std::time::Duration, input: Option<i32>, output: [Option<i32>; 2]) {
+    fn descriptor(&self) -> i32 {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let exit = self.fd.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd);
+        {
+            self.fd.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let exit = -1;
+        {
+            -1
+        }
+    }
+    pub(crate) fn wait_for_exit(&self, duration: std::time::Duration) -> bool {
+        let fd = self.descriptor();
+        if fd < 0 {
+            return false;
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, duration.as_millis() as i32) };
+        result > 0 && descriptor.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+    fn wait(&self, duration: std::time::Duration, input: Option<i32>, output: [Option<i32>; 2]) {
+        let exit = self.descriptor();
         if exit >= 0 || input.is_some() || output.iter().any(Option::is_some) {
             let mut descriptors = [
                 libc::pollfd {
@@ -1463,7 +1483,7 @@ fn darwin_child_exit_notifies_the_wait_loop() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let wakeup = ChildExitWakeup::new(child.id());
+    let wakeup = ProcessExitWakeup::new(child.id());
     drop(child.stdin.take());
     let mut event = libc::pollfd {
         fd: wakeup.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),

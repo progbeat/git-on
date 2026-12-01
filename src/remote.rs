@@ -1,6 +1,6 @@
 //! Explicit exact-object fetches. Git's promisor auto-fetch is never the loader.
 use crate::{
-    git::Git,
+    git::{Git, ProcessExitWakeup},
     pack_stream,
     recovery::{with_temporary_files, Scratch},
     transport,
@@ -72,6 +72,7 @@ struct LibrarySshStart {
 struct SshShutdown {
     confirmed: bool,
     library_record: Option<File>,
+    master: Option<(libc::pid_t, ProcessExitWakeup)>,
 }
 
 fn lock_library_ssh_start(run: &Path, socket: &Path) -> Result<LibrarySshStart> {
@@ -1184,10 +1185,16 @@ impl Remote {
                 if let Some(error) = lookup_error {
                     return Err(error.into());
                 }
-                // An absent path does not establish that a detached master exited.
-                return Ok(true);
+                // An absent path is insufficient evidence. Check the process
+                // identified through the owned socket during library startup.
+                if !shutdown.master.as_ref().is_some_and(|(pid, exit)| {
+                    exit.wait_for_exit(Duration::from_secs(1)) || ssh_master_has_exited(*pid)
+                }) {
+                    return Ok(true);
+                }
             }
             shutdown.confirmed = true;
+            shutdown.master = None;
         }
         if let Some(record) = &shutdown.library_record {
             remove_owned_file(&self.run.join(SSH_CONTROL_OWNER_FILE), record)
@@ -1266,6 +1273,9 @@ impl Remote {
             self.ssh_shutdown = Mutex::new(SshShutdown {
                 confirmed: false,
                 library_record: Some(record),
+                master: owned_ssh_master_pid(socket, owner)
+                    .ok()
+                    .map(|pid| (pid, ProcessExitWakeup::new(pid as u32))),
             });
         }
         Ok(())
@@ -1411,8 +1421,8 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     // Preserve the run when scratch could not be inspected and no record
     // established ownership.
     directory?;
-    // When the full record is missing, check the selected path conservatively.
-    // Only a recorded device/inode match makes the other name relevant.
+    // Once the startup marker has an identity, match it at either name.
+    // A name-only marker keeps the conservative check at the selected path.
     if let Some(marker) = read_ssh_start_marker(run)? {
         let standard = run.join(SSH_CONTROL_SOCKET);
         let mut fields = marker.splitn(2, |byte| *byte == b'\n');
@@ -1426,9 +1436,10 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
         let identity =
             identity_bytes.and_then(|bytes| serde_json::from_slice::<[u64; 2]>(bytes).ok());
         let paths = match selection {
-            Some((selected, other)) => {
-                [Some((selected, None)), identity.map(|id| (other, Some(id)))]
-            }
+            Some((selected, other)) => [
+                Some((selected, identity)),
+                identity.map(|id| (other, Some(id))),
+            ],
             // Legacy empty markers and interrupted name writes lack an exact name.
             None => [Some((socket, None)), Some((short.as_path(), None))],
         };
@@ -1637,7 +1648,43 @@ fn terminate_owned_master(
     owner: &SocketOwner,
     deadline: Instant,
 ) -> Result<MuxShutdown> {
-    let mut stream = loop {
+    let mut stream = connect_owned_ssh_master(socket, owner, deadline)?;
+    exchange_mux_shutdown(&mut stream, deadline)
+}
+
+fn owned_ssh_master_pid(socket: &Path, owner: &SocketOwner) -> Result<libc::pid_t> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut stream = connect_owned_ssh_master(socket, owner, deadline)?;
+    exchange_mux_greeting(&mut stream, deadline)?;
+    // OpenSSH's ALIVE_CHECK returns the listening master's PID.
+    mux_write(
+        &mut stream,
+        &[0, 0, 0, 8, 0x10, 0, 0, 4, 0, 0, 0, 0],
+        deadline,
+    )?;
+    let reply =
+        mux_packet(&mut stream, deadline)?.context("SSH master closed its status connection")?;
+    anyhow::ensure!(
+        reply.len() == 12 && reply[..8] == [0x80, 0, 0, 5, 0, 0, 0, 0],
+        "invalid SSH master status response"
+    );
+    let pid = libc::pid_t::try_from(u32::from_be_bytes(reply[8..].try_into()?))?;
+    anyhow::ensure!(pid > 0, "invalid SSH master PID");
+    Ok(pid)
+}
+
+fn ssh_master_has_exited(pid: libc::pid_t) -> bool {
+    // Signal zero checks existence. A reused PID keeps recovery conservative.
+    let result = unsafe { libc::kill(pid, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn connect_owned_ssh_master(
+    socket: &Path,
+    owner: &SocketOwner,
+    deadline: Instant,
+) -> Result<UnixStream> {
+    loop {
         if !owned_socket(socket, owner)? {
             bail!("owned SSH socket changed before shutdown");
         }
@@ -1649,7 +1696,7 @@ fn terminate_owned_master(
                     bail!("owned SSH socket changed during shutdown connection");
                 }
                 stream.set_nonblocking(false)?;
-                break stream;
+                return Ok(stream);
             }
             Some(error)
                 if matches!(
@@ -1661,8 +1708,7 @@ fn terminate_owned_master(
             }
             Some(error) => return Err(error).context("connect to owned SSH control endpoint"),
         }
-    };
-    exchange_mux_shutdown(&mut stream, deadline)
+    }
 }
 fn mux_remaining(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1719,9 +1765,8 @@ enum MuxShutdown {
     Closed,
 }
 
-fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<MuxShutdown> {
-    // OpenSSH PROTOCOL.mux: version 4 HELLO, then TERMINATE with request id 0.
-    // No session, authentication, TCP connection or external client is created.
+fn exchange_mux_greeting(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
+    // OpenSSH multiplex protocol version 4.
     mux_write(stream, &[0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 4], deadline)?;
     let hello = mux_packet(stream, deadline)?
         .context("owned SSH control endpoint closed before greeting")?;
@@ -1741,6 +1786,11 @@ fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<M
                 .context("invalid owned SSH mux greeting extension")?;
         }
     }
+    Ok(())
+}
+
+fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<MuxShutdown> {
+    exchange_mux_greeting(stream, deadline)?;
     mux_write(stream, &[0, 0, 0, 8, 0x10, 0, 0, 5, 0, 0, 0, 0], deadline)?;
     // OpenSSH accepts EOF after the complete termination request because the
     // master can exit before replying. The caller still checks the endpoint.
@@ -2224,6 +2274,22 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unavailable for a live control socket"));
+    }
+
+    #[test]
+    fn recovery_ignores_replacement_with_a_different_identity() {
+        let run = tempfile::tempdir_in("/tmp").unwrap();
+        let selected = run.path().join(SSH_CONTROL_SOCKET);
+        let original = File::create(run.path().join("former-owner"))
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let mut marker = register_ssh_master_start(run.path(), &selected).unwrap();
+        serde_json::to_writer(&mut marker, &[original.dev(), original.ino()]).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&selected).unwrap();
+
+        stop_connection(&selected).unwrap();
+        assert!(selected.exists());
     }
 
     #[test]
