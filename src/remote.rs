@@ -217,6 +217,21 @@ struct SocketOwner {
     inode: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client: Option<ControlClient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master: Option<SshMasterIdentity>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct SshMasterIdentity {
+    pid: libc::pid_t,
+    scope: SshMasterScope,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SshMasterScope {
+    boot: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid_namespace: Option<[u64; 2]>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1182,14 +1197,14 @@ impl Remote {
                 |path| stop_matched_connection(path, owner),
             )?;
             if !stopped {
-                if let Some(error) = lookup_error {
-                    return Err(error.into());
-                }
                 // An absent path is insufficient evidence. Check the process
-                // identified through the owned socket during library startup.
+                // identified through the owned socket during startup.
                 if !shutdown.master.as_ref().is_some_and(|(pid, exit)| {
                     exit.wait_for_exit(Duration::from_secs(1)) || ssh_master_has_exited(*pid)
                 }) {
+                    if let Some(error) = lookup_error {
+                        return Err(error.into());
+                    }
                     return Ok(true);
                 }
             }
@@ -1227,6 +1242,7 @@ impl Remote {
             device: metadata.dev(),
             inode: metadata.ino(),
             client: Some(client.clone()),
+            master: None,
         };
         let owner = self.socket_owner.insert(owner);
         if let Some(mut marker) = self.ssh_start_marker.take() {
@@ -1237,6 +1253,8 @@ impl Remote {
             // cannot extend the marker.
             let _ = marker.write_all(&identity);
         }
+        let pid = owned_ssh_master_pid(socket, owner).ok();
+        owner.master = pid.and_then(SshMasterIdentity::observe);
         let run = socket.parent().unwrap();
         let record = with_temporary_files(run, self.run_id.as_deref(), Scratch::Ssh, |directory| {
             use std::io::ErrorKind::{PermissionDenied, Unsupported};
@@ -1269,15 +1287,11 @@ impl Remote {
             }
         })
         .context("record owned SSH control socket")?;
-        if self.run_id.is_none() {
-            self.ssh_shutdown = Mutex::new(SshShutdown {
-                confirmed: false,
-                library_record: Some(record),
-                master: owned_ssh_master_pid(socket, owner)
-                    .ok()
-                    .map(|pid| (pid, ProcessExitWakeup::new(pid as u32))),
-            });
-        }
+        self.ssh_shutdown = Mutex::new(SshShutdown {
+            confirmed: false,
+            library_record: self.run_id.is_none().then_some(record),
+            master: pid.map(|pid| (pid, ProcessExitWakeup::new(pid as u32))),
+        });
         Ok(())
     }
     pub fn failure(&self) -> Option<String> {
@@ -1393,11 +1407,30 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     // That record can identify the endpoint even when scratch is inaccessible.
     let external = directory.as_deref().ok().filter(|path| *path != run);
     let mut lookup_error = None;
+    let marker = std::cell::OnceCell::new();
+    let mut confirmed_exit = false;
+    let mut unconfirmed_record = false;
     for location in external.into_iter().chain([run]) {
         let Some((identity, value)) = open_record(location).ok().and_then(read_socket_record)
         else {
             continue;
         };
+        if identity
+            .master
+            .is_some_and(|master| master.has_exited(Duration::ZERO))
+            && marker
+                .get_or_init(|| read_ssh_start_marker(run))
+                .as_ref()
+                .ok()
+                .and_then(|marker| marker.as_deref())
+                .and_then(|marker| parse_ssh_start_marker(marker).1)
+                == Some([identity.device, identity.inode])
+        {
+            // The marker associates this process with the startup in this run.
+            confirmed_exit = true;
+            continue;
+        }
+        unconfirmed_record = true;
         if stop_owned_paths(
             [Some(socket), alternate],
             &identity,
@@ -1413,6 +1446,9 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
             return Ok(());
         }
     }
+    if confirmed_exit && !unconfirmed_record {
+        return Ok(());
+    }
     // Either name can identify the owned socket. Retain the run if a lookup
     // failed and no record could identify it through another path.
     if let Some(error) = lookup_error {
@@ -1423,18 +1459,17 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     directory?;
     // Once the startup marker has an identity, match it at either name.
     // A name-only marker keeps the conservative check at the selected path.
-    if let Some(marker) = read_ssh_start_marker(run)? {
+    if let Some(marker) = marker
+        .into_inner()
+        .unwrap_or_else(|| read_ssh_start_marker(run))?
+    {
         let standard = run.join(SSH_CONTROL_SOCKET);
-        let mut fields = marker.splitn(2, |byte| *byte == b'\n');
-        let name = fields.next().unwrap_or_default();
-        let identity_bytes = fields.next();
-        let selection = match (name, identity_bytes) {
-            (b"ssh-control", Some(_)) => Some((standard.as_path(), short.as_path())),
-            (b"ssh", Some(_)) => Some((short.as_path(), standard.as_path())),
+        let (name, identity) = parse_ssh_start_marker(&marker);
+        let selection = match name {
+            Some(SSH_CONTROL_SOCKET) => Some((standard.as_path(), short.as_path())),
+            Some(SHORT_SSH_CONTROL_SOCKET) => Some((short.as_path(), standard.as_path())),
             _ => None,
         };
-        let identity =
-            identity_bytes.and_then(|bytes| serde_json::from_slice::<[u64; 2]>(bytes).ok());
         let paths = match selection {
             Some((selected, other)) => [
                 Some((selected, identity)),
@@ -1455,6 +1490,21 @@ pub fn stop_connection(socket: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+fn parse_ssh_start_marker(marker: &[u8]) -> (Option<&'static str>, Option<[u64; 2]>) {
+    let mut fields = marker.splitn(2, |byte| *byte == b'\n');
+    let name = fields.next().unwrap_or_default();
+    let Some(identity) = fields.next() else {
+        return (None, None);
+    };
+    let name = match name {
+        b"ssh-control" => SSH_CONTROL_SOCKET,
+        b"ssh" => SHORT_SSH_CONTROL_SOCKET,
+        _ => return (None, None),
+    };
+    (Some(name), serde_json::from_slice(identity).ok())
+}
+
 fn read_ssh_start_marker(run: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let path = run.join(SSH_MASTER_MARKER);
     let Some(metadata) = metadata_if_present(&path)?.filter(fs::Metadata::is_file) else {
@@ -1502,6 +1552,9 @@ fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
         device: value.get("device")?.as_u64()?,
         inode: value.get("inode")?.as_u64()?,
         client: None,
+        master: value
+            .get("master")
+            .and_then(|master| serde::Deserialize::deserialize(master).ok()),
     };
     Some((identity, value))
 }
@@ -1610,21 +1663,32 @@ fn stop_matched_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
     {
         bail!("owned SSH shutdown did not close its control socket; retain the run for --cleanup");
     }
-    if matches!(reply, MuxShutdown::Closed) && alternate_socket_matches(socket, owner)? {
+    if matches!(reply, MuxShutdown::Closed) && alternate_socket_matches(socket, owner, deadline)? {
         // A moved endpoint still needs to be checked at its new name.
         return Ok(false);
     }
     Ok(true)
 }
 
-fn alternate_socket_matches(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
+fn alternate_socket_matches(
+    socket: &Path,
+    owner: &SocketOwner,
+    deadline: Instant,
+) -> std::io::Result<bool> {
     let alternate = alternate_ssh_control_path(socket);
     let error = match owned_socket(&alternate, owner) {
         Ok(matches) => return Ok(matches),
         Err(error) => error,
     };
-    // Directory entries can rule out a match when lookup of the unused
-    // pathname fails. Keep recovery state if its inode could be the owner.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if owner
+        .master
+        .is_some_and(|master| master.has_exited(remaining))
+    {
+        return Ok(false);
+    }
+    // The verified peer already closed after TERMINATE. For older records,
+    // directory entries can rule out a match at the unused pathname.
     let Some((directory, name)) = alternate.parent().zip(alternate.file_name()) else {
         return Err(error);
     };
@@ -1677,6 +1741,78 @@ fn ssh_master_has_exited(pid: libc::pid_t) -> bool {
     // Signal zero checks existence. A reused PID keeps recovery conservative.
     let result = unsafe { libc::kill(pid, 0) };
     result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+impl SshMasterIdentity {
+    fn observe(pid: libc::pid_t) -> Option<Self> {
+        let scope = SshMasterScope::current()?;
+        #[cfg(target_os = "linux")]
+        if pid_namespace(&format!("/proc/{pid}/ns/pid")) != scope.pid_namespace {
+            return None;
+        }
+        Some(Self { pid, scope })
+    }
+
+    fn has_exited(self, timeout: Duration) -> bool {
+        // A saved PID can only be interpreted in the scope that recorded it.
+        self.pid > 0
+            && SshMasterScope::current() == Some(self.scope)
+            && (ssh_master_has_exited(self.pid)
+                || ProcessExitWakeup::new(self.pid as u32).wait_for_exit(timeout))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_namespace(path: &str) -> Option<[u64; 2]> {
+    let metadata = fs::metadata(path).ok()?;
+    Some([metadata.dev(), metadata.ino()])
+}
+
+impl SshMasterScope {
+    #[cfg(target_os = "linux")]
+    fn current() -> Option<Self> {
+        let namespace = pid_namespace("/proc/self/ns/pid")?;
+        // The procfs mount must interpret numeric PIDs the same way we do.
+        if pid_namespace(&format!("/proc/{}/ns/pid", std::process::id())) != Some(namespace) {
+            return None;
+        }
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(Self {
+            boot: *uuid::Uuid::parse_str(boot.trim()).ok()?.as_bytes(),
+            pid_namespace: Some(namespace),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current() -> Option<Self> {
+        let mut value = [0u8; 37];
+        let mut length = value.len();
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                value.as_mut_ptr().cast(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let boot = std::ffi::CStr::from_bytes_until_nul(&value)
+            .ok()?
+            .to_str()
+            .ok()?;
+        Some(Self {
+            boot: *uuid::Uuid::parse_str(boot).ok()?.as_bytes(),
+            pid_namespace: None,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn current() -> Option<Self> {
+        None
+    }
 }
 
 fn connect_owned_ssh_master(
@@ -2199,6 +2335,7 @@ mod tests {
                     device: metadata.dev(),
                     inode: metadata.ino(),
                     client: None,
+                    master: None,
                 })
                 .unwrap(),
             )
@@ -2292,6 +2429,26 @@ mod tests {
         assert!(selected.exists());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn saved_master_exit_requires_the_original_scope() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let master = SshMasterIdentity::observe(child.id() as libc::pid_t);
+        let exited_while_running = master.is_some_and(|master| master.has_exited(Duration::ZERO));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let mut master = master.unwrap();
+
+        assert!(!exited_while_running);
+        assert!(master.has_exited(Duration::ZERO));
+        master.scope.boot[0] ^= 1;
+        assert!(!master.has_exited(Duration::ZERO));
+    }
+
     #[test]
     fn recovery_keeps_a_live_endpoint_when_the_registered_owner_is_stale() {
         let run = tempfile::tempdir_in("/tmp").unwrap();
@@ -2309,6 +2466,7 @@ mod tests {
                 device: metadata.dev(),
                 inode: metadata.ino() ^ 1,
                 client: None,
+                master: None,
             })
             .unwrap(),
         )

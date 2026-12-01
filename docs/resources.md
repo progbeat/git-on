@@ -70,6 +70,9 @@ stores its device and inode when possible. If the ownership record is
 unavailable, cleanup checks the saved socket identity at either name. A
 name-only marker keeps the check at the selected name. An older empty marker
 can refer to either name.
+An ownership record paired with its startup marker can confirm that the
+master already exited. Process identity applies within its original boot and
+PID namespace.
 
 For registered CLI runs, native index revision resolution, private repositories
 for remote signature verification, and SSH recovery try an existing writable
