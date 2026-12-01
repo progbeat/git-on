@@ -15,7 +15,7 @@ use std::{
     io::{Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirEntryExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::{AsRawFd, FromRawFd},
         net::{SocketAddr, UnixStream},
     },
@@ -1577,15 +1577,17 @@ fn stop_matched_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
     // Send OpenSSH's mux terminate request ourselves: shutdown executes no
     // selected-client bytes, including script wrappers or legacy PATH clients.
     let deadline = Instant::now() + Duration::from_secs(1);
-    if let Err(error) = terminate_owned_master(socket, owner, deadline) {
-        return match remove_disconnected_socket(socket, owner)? {
-            SocketState::Live => {
-                Err(error).context("owned SSH mux shutdown failed; retain the run for --cleanup")
+    let reply = match terminate_owned_master(socket, owner, deadline) {
+        Ok(reply) => reply,
+        Err(error) => {
+            return match remove_disconnected_socket(socket, owner)? {
+                SocketState::Live => Err(error)
+                    .context("owned SSH mux shutdown failed; retain the run for --cleanup"),
+                SocketState::Removed => Ok(true),
+                SocketState::Unmatched => Ok(false),
             }
-            SocketState::Removed => Ok(true),
-            SocketState::Unmatched => Ok(false),
-        };
-    }
+        }
+    };
     while owned_socket(socket, owner)? && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1597,9 +1599,44 @@ fn stop_matched_connection(socket: &Path, owner: &SocketOwner) -> Result<bool> {
     {
         bail!("owned SSH shutdown did not close its control socket; retain the run for --cleanup");
     }
+    if matches!(reply, MuxShutdown::Closed) && alternate_socket_matches(socket, owner)? {
+        // A moved endpoint still needs to be checked at its new name.
+        return Ok(false);
+    }
     Ok(true)
 }
-fn terminate_owned_master(socket: &Path, owner: &SocketOwner, deadline: Instant) -> Result<()> {
+
+fn alternate_socket_matches(socket: &Path, owner: &SocketOwner) -> std::io::Result<bool> {
+    let alternate = alternate_ssh_control_path(socket);
+    let error = match owned_socket(&alternate, owner) {
+        Ok(matches) => return Ok(matches),
+        Err(error) => error,
+    };
+    // Directory entries can rule out a match when lookup of the unused
+    // pathname fails. Keep recovery state if its inode could be the owner.
+    let Some((directory, name)) = alternate.parent().zip(alternate.file_name()) else {
+        return Err(error);
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Err(error);
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return Err(error) };
+        if entry.file_name() == name {
+            if entry.ino() == 0 || entry.ino() == owner.inode {
+                return Err(error);
+            }
+            break;
+        }
+    }
+    Ok(false)
+}
+
+fn terminate_owned_master(
+    socket: &Path,
+    owner: &SocketOwner,
+    deadline: Instant,
+) -> Result<MuxShutdown> {
     let mut stream = loop {
         if !owned_socket(socket, owner)? {
             bail!("owned SSH socket changed before shutdown");
@@ -1646,35 +1683,48 @@ fn mux_write(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> Re
     }
     Ok(())
 }
-fn mux_read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
+fn mux_read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<bool> {
+    let length = bytes.len();
     while !bytes.is_empty() {
         stream.set_read_timeout(Some(mux_remaining(deadline)?))?;
         match stream.read(bytes) {
-            Ok(0) => bail!("owned SSH control endpoint closed during shutdown"),
+            Ok(0) if bytes.len() == length => return Ok(false),
+            Ok(0) => bail!("truncated owned SSH mux packet"),
             Ok(count) => bytes = &mut bytes[count..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error).context("read owned SSH mux shutdown"),
         }
     }
-    Ok(())
+    Ok(true)
 }
-fn mux_packet(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+fn mux_packet(stream: &mut UnixStream, deadline: Instant) -> Result<Option<Vec<u8>>> {
     let mut length = [0; 4];
-    mux_read(stream, &mut length, deadline)?;
+    if !mux_read(stream, &mut length, deadline)? {
+        return Ok(None);
+    }
     let length = u32::from_be_bytes(length) as usize;
     // Bound an unsupported/malformed local peer before allocating its packet.
     if !(8..=65536).contains(&length) {
         bail!("invalid owned SSH mux packet length {length}");
     }
     let mut packet = vec![0; length];
-    mux_read(stream, &mut packet, deadline)?;
-    Ok(packet)
+    anyhow::ensure!(
+        mux_read(stream, &mut packet, deadline)?,
+        "truncated owned SSH mux packet"
+    );
+    Ok(Some(packet))
 }
-fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
+enum MuxShutdown {
+    Acknowledged,
+    Closed,
+}
+
+fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<MuxShutdown> {
     // OpenSSH PROTOCOL.mux: version 4 HELLO, then TERMINATE with request id 0.
     // No session, authentication, TCP connection or external client is created.
     mux_write(stream, &[0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 4], deadline)?;
-    let hello = mux_packet(stream, deadline)?;
+    let hello = mux_packet(stream, deadline)?
+        .context("owned SSH control endpoint closed before greeting")?;
     if hello[..8] != [0, 0, 0, 1, 0, 0, 0, 4] {
         bail!("unsupported owned SSH mux greeting");
     }
@@ -1692,11 +1742,15 @@ fn exchange_mux_shutdown(stream: &mut UnixStream, deadline: Instant) -> Result<(
         }
     }
     mux_write(stream, &[0, 0, 0, 8, 0x10, 0, 0, 5, 0, 0, 0, 0], deadline)?;
-    let reply = mux_packet(stream, deadline)?;
-    if reply != [0x80, 0, 0, 1, 0, 0, 0, 0] {
-        bail!("owned SSH master refused or returned an invalid shutdown acknowledgement");
+    // OpenSSH accepts EOF after the complete termination request because the
+    // master can exit before replying. The caller still checks the endpoint.
+    match mux_packet(stream, deadline)? {
+        Some(reply) if reply == [0x80, 0, 0, 1, 0, 0, 0, 0] => Ok(MuxShutdown::Acknowledged),
+        Some(_) => {
+            bail!("owned SSH master refused or returned an invalid shutdown acknowledgement")
+        }
+        None => Ok(MuxShutdown::Closed),
     }
-    Ok(())
 }
 enum SocketState {
     Live,
@@ -2261,6 +2315,24 @@ mod tests {
             drop(client);
             peer.join().unwrap();
         }
+    }
+    #[test]
+    fn mux_shutdown_accepts_eof_after_termination_request() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut request = [0; 12];
+            server.read_exact(&mut request).unwrap();
+            server
+                .write_all(&[0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 4])
+                .unwrap();
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 0x10, 0, 0, 5, 0, 0, 0, 0]);
+            server.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let shutdown = exchange_mux_shutdown(&mut client, Instant::now() + Duration::from_secs(1));
+        drop(client);
+        peer.join().unwrap();
+        assert!(matches!(shutdown.unwrap(), MuxShutdown::Closed));
     }
     #[test]
     fn mux_shutdown_rejects_nonmatching_acknowledgements() {
