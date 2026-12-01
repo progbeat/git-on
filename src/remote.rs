@@ -217,7 +217,11 @@ struct SocketOwner {
     inode: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client: Option<ControlClient>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "observed_master"
+    )]
     master: Option<SshMasterIdentity>,
 }
 
@@ -1542,18 +1546,26 @@ fn read_socket_record(file: File) -> Option<(SocketOwner, serde_json::Value)> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_reader(file).ok()?;
-    let format = value.get("format")?.as_str()?;
+    let mut value: serde_json::Value = serde_json::from_reader(file).ok()?;
+    let fields = value.as_object_mut()?;
+    // The PID from older Linux records was relative to OpenSSH's namespace.
+    // On macOS the old and new records use the same PID source.
+    if let Some(master) = fields.remove("master") {
+        if cfg!(not(target_os = "linux")) {
+            fields.entry("observed_master").or_insert(master);
+        }
+    }
+    let format = fields.get("format")?.as_str()?;
     if format != "git-on-ssh-control-v1" {
         return None;
     }
     let identity = SocketOwner {
         format: format.to_owned(),
-        device: value.get("device")?.as_u64()?,
-        inode: value.get("inode")?.as_u64()?,
+        device: fields.get("device")?.as_u64()?,
+        inode: fields.get("inode")?.as_u64()?,
         client: None,
-        master: value
-            .get("master")
+        master: fields
+            .get("observed_master")
             .and_then(|master| serde::Deserialize::deserialize(master).ok()),
     };
     Some((identity, value))
@@ -1720,21 +1732,100 @@ fn owned_ssh_master_pid(socket: &Path, owner: &SocketOwner) -> Result<libc::pid_
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut stream = connect_owned_ssh_master(socket, owner, deadline)?;
     exchange_mux_greeting(&mut stream, deadline)?;
-    // OpenSSH's ALIVE_CHECK returns the listening master's PID.
+    #[cfg(target_os = "linux")]
+    enable_mux_credentials(&stream)?;
     mux_write(
         &mut stream,
         &[0, 0, 0, 8, 0x10, 0, 0, 4, 0, 0, 0, 0],
         deadline,
     )?;
-    let reply =
-        mux_packet(&mut stream, deadline)?.context("SSH master closed its status connection")?;
+    let mut reply = [0; 16];
+    #[cfg(target_os = "linux")]
+    let (consumed, pid) = receive_mux_sender(&stream, &mut reply, deadline)?;
+    #[cfg(not(target_os = "linux"))]
+    let consumed = 0;
     anyhow::ensure!(
-        reply.len() == 12 && reply[..8] == [0x80, 0, 0, 5, 0, 0, 0, 0],
+        mux_read(&mut stream, &mut reply[consumed..], deadline)?,
+        "SSH master closed its status connection"
+    );
+    anyhow::ensure!(
+        reply[..12] == [0, 0, 0, 12, 0x80, 0, 0, 5, 0, 0, 0, 0],
         "invalid SSH master status response"
     );
-    let pid = libc::pid_t::try_from(u32::from_be_bytes(reply[8..].try_into()?))?;
+    #[cfg(not(target_os = "linux"))]
+    let pid = libc::pid_t::try_from(u32::from_be_bytes(reply[12..].try_into()?))?;
     anyhow::ensure!(pid > 0, "invalid SSH master PID");
     Ok(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn enable_mux_credentials(stream: &UnixStream) -> std::io::Result<()> {
+    let enabled: libc::c_int = 1;
+    let status = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&raw const enabled).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn receive_mux_sender(
+    stream: &UnixStream,
+    reply: &mut [u8],
+    deadline: Instant,
+) -> Result<(usize, libc::pid_t)> {
+    // SO_PEERCRED would identify the process that called listen before
+    // OpenSSH forked. SO_PASSCRED identifies the reply's actual sender and
+    // gives its PID in the receiver's namespace.
+    #[repr(C)]
+    struct Credentials {
+        header: libc::cmsghdr,
+        sender: libc::ucred,
+    }
+    let mut bytes = libc::iovec {
+        iov_base: reply.as_mut_ptr().cast(),
+        iov_len: reply.len(),
+    };
+    loop {
+        // Linux delivers SCM_CREDENTIALS first. Reserve exactly that message
+        // so that ancillary file descriptors are discarded by the kernel.
+        let mut credentials: Credentials = unsafe { std::mem::zeroed() };
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &raw mut bytes;
+        message.msg_iovlen = 1;
+        message.msg_control = (&raw mut credentials).cast();
+        message.msg_controllen =
+            unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as _) } as _;
+        let control_len = message.msg_controllen;
+        stream.set_read_timeout(Some(mux_remaining(deadline)?))?;
+        let count =
+            unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("read SSH master status with sender credentials");
+        }
+        anyhow::ensure!(
+            count > 0
+                && message.msg_flags & libc::MSG_CTRUNC == 0
+                && message.msg_controllen == control_len
+                && credentials.header.cmsg_len == control_len
+                && credentials.header.cmsg_level == libc::SOL_SOCKET
+                && credentials.header.cmsg_type == libc::SCM_CREDENTIALS,
+            "SSH master status lacks sender credentials"
+        );
+        return Ok((count as usize, credentials.sender.pid));
+    }
 }
 
 fn ssh_master_has_exited(pid: libc::pid_t) -> bool {
@@ -1746,10 +1837,6 @@ fn ssh_master_has_exited(pid: libc::pid_t) -> bool {
 impl SshMasterIdentity {
     fn observe(pid: libc::pid_t) -> Option<Self> {
         let scope = SshMasterScope::current()?;
-        #[cfg(target_os = "linux")]
-        if pid_namespace(&format!("/proc/{pid}/ns/pid")) != scope.pid_namespace {
-            return None;
-        }
         Some(Self { pid, scope })
     }
 
@@ -1762,24 +1849,14 @@ impl SshMasterIdentity {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn pid_namespace(path: &str) -> Option<[u64; 2]> {
-    let metadata = fs::metadata(path).ok()?;
-    Some([metadata.dev(), metadata.ino()])
-}
-
 impl SshMasterScope {
     #[cfg(target_os = "linux")]
     fn current() -> Option<Self> {
-        let namespace = pid_namespace("/proc/self/ns/pid")?;
-        // The procfs mount must interpret numeric PIDs the same way we do.
-        if pid_namespace(&format!("/proc/{}/ns/pid", std::process::id())) != Some(namespace) {
-            return None;
-        }
+        let namespace = fs::metadata("/proc/self/ns/pid").ok()?;
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         Some(Self {
             boot: *uuid::Uuid::parse_str(boot.trim()).ok()?.as_bytes(),
-            pid_namespace: Some(namespace),
+            pid_namespace: Some([namespace.dev(), namespace.ino()]),
         })
     }
 
@@ -2328,16 +2405,16 @@ mod tests {
                 std::os::unix::net::UnixListener::bind(&socket).unwrap()
             };
             let metadata = fs::symlink_metadata(&socket).unwrap();
+            let boot = [0u8; 16];
+            let legacy_record = serde_json::json!({
+                "format": "git-on-ssh-control-v1",
+                "device": metadata.dev(),
+                "inode": metadata.ino(),
+                "master": { "pid": std::process::id(), "scope": { "boot": boot } },
+            });
             fs::write(
                 run.path().join(SSH_CONTROL_OWNER_FILE),
-                serde_json::to_vec(&SocketOwner {
-                    format: "git-on-ssh-control-v1".into(),
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
-                    client: None,
-                    master: None,
-                })
-                .unwrap(),
+                serde_json::to_vec(&legacy_record).unwrap(),
             )
             .unwrap();
             drop(listener);
@@ -2427,6 +2504,25 @@ mod tests {
 
         stop_connection(&selected).unwrap();
         assert!(selected.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mux_sender_credentials_identify_the_writing_child() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        enable_mux_credentials(&reader).unwrap();
+        let mut child = Command::new("printf")
+            .arg("x")
+            .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut reply = [0];
+        let sender =
+            receive_mux_sender(&reader, &mut reply, Instant::now() + Duration::from_secs(5));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(sender.unwrap(), (1, pid));
+        assert_eq!(&reply, b"x");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

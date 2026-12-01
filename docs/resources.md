@@ -71,8 +71,9 @@ unavailable, cleanup checks the saved socket identity at either name. A
 name-only marker keeps the check at the selected name. An older empty marker
 can refer to either name.
 An ownership record paired with its startup marker can confirm that the
-master already exited. Process identity applies within its original boot and
-PID namespace.
+master already exited. On Linux, the kernel identifies the process that sent
+the control reply. The saved PID applies within the boot and PID namespace
+that recorded it.
 
 For registered CLI runs, native index revision resolution, private repositories
 for remote signature verification, and SSH recovery try an existing writable
