@@ -18,7 +18,8 @@ import sys
 import time
 import unittest
 import uuid
-from support.run_storage import run_directories
+from urllib.parse import urlsplit
+from support.run_storage import run_directories, run_lock
 
 SPEC = importlib.util.spec_from_file_location('git_on_remote_fixtures', Path(__file__).with_name('remote.py'))
 remote = importlib.util.module_from_spec(SPEC)
@@ -55,6 +56,132 @@ class SshRegressionTests(unittest.TestCase):
         f.finish(process)
         self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 1)
         self.assertEqual(list(f.root.glob('*/ssh-control')), [])
+
+    def test_failed_ssh_start_can_retry_in_the_same_run_directory(self):
+        f = self.f
+        url = f.ssh()
+        f.env['GIT_SSH_COMMAND'] += ' -o ConnectTimeout=2'
+        wrapper = f.root / 'ssh-control-file-fixture'
+        # Some OpenSSH versions remove non-socket files while trying to
+        # multiplex. Keep the conflicting file present for Git-on's cleanup.
+        wrapper.write_text('#!/bin/sh\n[ ! -f "$GIT_ON_SSH_CONTROL_PATH" ] || exit 1\nexec ssh "$@"\n')
+        wrapper.chmod(0o700)
+        control_file_command = shlex.quote(str(wrapper)) + f.env['GIT_SSH_COMMAND'][3:]
+        endpoint = urlsplit(url)
+        with socket.socket() as unavailable:
+            # Reserve the port without serving SSH so it cannot be reused by another listener.
+            unavailable.bind(('127.0.0.1', 0))
+            port = unavailable.getsockname()[1]
+            first = endpoint._replace(netloc=f'{endpoint.username}@127.0.0.1:{port}').geturl()
+            connection_error = rb'first load: .*ssh: connect to host 127\.0\.0\.1 port \d+'
+            for initial, args, diagnostic in (
+                ('unused-short-name', ['--retry-after', first, '--unused-short-socket-name'], connection_error),
+                ('control-file', ['--retry-control-file'],
+                 rb'first load: .*owned SSH control path is not a socket'),
+                ('publication', ['--retry-owner-conflict'], rb'first load: .*record owned SSH control socket:.*File exists'),
+            ):
+                with self.subTest(initial=initial):
+                    env = dict(f.env, TMPDIR='/tmp')
+                    if initial == 'control-file':
+                        env['GIT_SSH_COMMAND'] = control_file_command
+                    result = subprocess.run(
+                        [str(remote.OPTIONS.probe.resolve()), url, 'HEAD', *args],
+                        cwd=f.cwd, env=env,
+                        input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+                    )
+                    self.assertRegex(result.stderr, diagnostic)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = [json.loads(line) for line in result.stdout.splitlines()]
+                    self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
+
+    def test_missing_ssh_branch_can_retry_in_the_same_run_directory(self):
+        f = self.f
+        result = subprocess.run(
+            [str(remote.OPTIONS.probe.resolve()), f.ssh(), 'HEAD', '--retry-revision', 'missing-branch'],
+            cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+        )
+        self.assertIn(b'first load: OpenSSH could not select a revision', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row['data'] for row in report if 'data' in row], ['expected\n'])
+        self.assertEqual((f.root / 'sshd.log').read_text().count('Accepted publickey'), 2)
+
+    def test_library_shutdown_after_master_exits(self):
+        f = self.f
+        process = f.probe(f.ssh())
+        f.line(process)
+        control = next(path for name in ('ssh-control', 'ssh')
+                       for path in f.root.glob(f'*/{name}') if path.is_socket())
+        remote.run(['ssh', '-F', os.devnull, '-S', control, '-O', 'exit', 'git-on-control'],
+                   env=f.env, timeout=5)
+        deadline = time.monotonic() + 5
+        while control.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(control.exists())
+        f.finish(process)
+        self.assertFalse(control.parent.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
+    def test_ssh_owner_record_publication_preserves_fallbacks(self):
+        f = self.f
+        url = f.ssh()
+        # The probe uses the ordinary run directory. Trace just the probe so
+        # the real OpenSSH child can still publish its own control socket.
+        for unavailable in ('renameat2', 'renameat2,link,linkat'):
+            with self.subTest(unavailable=unavailable):
+                result = subprocess.run(
+                    ['strace', '-e', f'inject={unavailable}:error=EOPNOTSUPP', '-e', 'trace=renameat2,link,linkat',
+                     str(remote.OPTIONS.probe.resolve()), url, 'HEAD', '--metrics-only'],
+                    cwd=f.cwd, env=f.env, input=b'read deep/file\nexit\n', capture_output=True, timeout=25,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex(result.stderr, rb'\brenameat2\(.*\(INJECTED\)')
+                link_result = rb'\blink(?:at)?\(.*= '
+                self.assertRegex(result.stderr, link_result + (
+                    rb'0\b' if unavailable == 'renameat2' else rb'.*\(INJECTED\)'))
+                rows = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual([row['data'] for row in rows if 'data' in row], ['expected\n'])
+                self.assertEqual(list(f.root.glob('*/ssh-control')), [])
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('strace'), 'Linux strace fault injection')
+    def test_cleanup_handles_ssh_endpoint_metadata_errors(self):
+        f = self.f
+        cases = (
+            ('.ssh-master', None, False),
+            ('ssh-control', None, False),
+            # A short socket can be renamed to the standard path after startup.
+            ('ssh-control', 'ssh-control', False),
+            ('ssh-control', 'ssh', True),
+        )
+        for index, (unreadable, owned_name, should_clean) in enumerate(cases):
+            with self.subTest(unreadable=unreadable, owned_name=owned_name):
+                run = f.root / f'r{index}'
+                run.mkdir(mode=0o700)
+                (run / f'.git-on-lock-{uuid.uuid4()}').touch(mode=0o600)
+                (run / '.ssh-master').write_bytes(b'ssh\n' if owned_name else b'')
+                path = run / (owned_name or 'ssh-control')
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(path))
+                    if owned_name:
+                        identity = path.stat()
+                        owner = dict(format='git-on-ssh-control-v1', device=identity.st_dev, inode=identity.st_ino)
+                        (run / 'ssh-control-owner').write_text(json.dumps(owner))
+                    if not should_clean:
+                        listener.listen()
+                    result = subprocess.run(
+                        ['strace', '-P', str(run / unreadable), '-e', 'trace=newfstatat,statx',
+                         '-e', 'inject=newfstatat,statx:error=EIO',
+                         str(remote.OPTIONS.binary.resolve()), '--cleanup', str(run)],
+                        cwd=f.cwd, env=f.env, capture_output=True, timeout=20,
+                    )
+                    self.assertIn(b'(INJECTED)', result.stderr)
+                    if should_clean:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse(run.exists())
+                    else:
+                        self.assertEqual(result.returncode, 125, result.stderr)
+                        self.assertIn(b'git-on: Input/output error', result.stderr)
+                        self.assertTrue(path.is_socket())
 
     def shutdown_selected_client_outside_path(self, selection, recovery):
         f = remote.Fixture()
@@ -735,9 +862,9 @@ class SshRegressionTests(unittest.TestCase):
         native_children = []
         try:
             deadline = time.monotonic() + 5
-            while not any((path / '.state').is_file() for path in run_directories(f.root)) and process.poll() is None and time.monotonic() < deadline:
+            while not any(run_lock(path) for path in run_directories(f.root)) and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(.01)
-            self.assertTrue(any((path / '.state').is_file() for path in run_directories(f.root)), 'runner state was never created')
+            self.assertTrue(any(run_lock(path) for path in run_directories(f.root)), 'runner state was never created')
             deadline = time.monotonic() + 5
             while not native_children and process.poll() is None and time.monotonic() < deadline:
                 for entry in Path('/proc').iterdir():
@@ -779,19 +906,24 @@ class SshRegressionTests(unittest.TestCase):
         url = f.ssh()
         user_host, port_and_path = url.removeprefix('ssh://').split(':', 1)
         port = port_and_path.split('/', 1)[0]
-        for owner_mode in ('replaced', 'missing', 'malformed'):
-            with self.subTest(owner_mode=owner_mode):
-                unrelated = f.root / ('unrelated-master-' + owner_mode)
-                remote.run(shlex.split(f.env['GIT_SSH_COMMAND']) + [
-                    '-p', port, '-M', '-S', str(unrelated), '-o', 'ControlPersist=yes', '-fN', user_host], env=f.env)
-                self.addCleanup(lambda path=unrelated: subprocess.run(
-                    ['ssh', '-F', '/dev/null', '-S', str(path), '-O', 'exit', 'unused'],
-                    capture_output=True, timeout=5))
-                stale = f.root / ('git-on-stale-' + owner_mode)
+        unrelated = f.root / 'unrelated-master'
+        remote.run(shlex.split(f.env['GIT_SSH_COMMAND']) + [
+            '-p', port, '-M', '-S', str(unrelated), '-o', 'ControlPersist=yes', '-fN', user_host], env=f.env)
+        self.addCleanup(lambda: subprocess.run(
+            ['ssh', '-F', '/dev/null', '-S', str(unrelated), '-O', 'exit', 'unused'],
+            capture_output=True, timeout=5))
+        for owner_mode, legacy in (('replaced', True), ('missing', True),
+                                   ('malformed', True), ('missing', False)):
+            with self.subTest(owner_mode=owner_mode, legacy=legacy):
+                name = owner_mode if legacy else 'current'
+                stale = f.root / ('git-on-stale-' + name)
                 stale.mkdir(mode=0o700)
-                (stale / '.lock').touch()
-                (stale / '.state').write_text(json.dumps(dict(
-                    format='git-on-temp-v1', id=str(uuid.uuid4()))))
+                run_id = str(uuid.uuid4())
+                if legacy:
+                    (stale / '.lock').touch()
+                    (stale / '.state').write_text(json.dumps(dict(format='git-on-temp-v1', id=run_id)))
+                else:
+                    (stale / ('.git-on-lock-' + run_id)).touch(mode=0o600, exist_ok=False)
                 target = stale / 'ssh-control'
                 if owner_mode == 'replaced':
                     with socket.socket(socket.AF_UNIX) as original:

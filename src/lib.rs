@@ -10,6 +10,8 @@ mod pack_stream;
 pub mod platform;
 pub mod policy;
 mod raw_blob;
+#[doc(hidden)]
+pub mod recovery;
 pub mod remote;
 pub mod snapshot;
 mod spool;

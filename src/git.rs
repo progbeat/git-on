@@ -50,98 +50,13 @@ pub(crate) fn read_only(command: &mut Command) -> &mut Command {
         .env("GIT_TRACE2_PERF", "0")
 }
 
-pub(crate) fn native_scratch(run: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = std::fs::Permissions::from_mode(0o700);
-    #[cfg(target_os = "linux")]
-    if let Some(id) = std::fs::read(run.join(".state"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|state| uuid::Uuid::parse_str(state.get("id")?.as_str()?).ok())
-    {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        for parent in runtime
-            .iter()
-            .map(PathBuf::as_path)
-            .chain([Path::new("/dev/shm")])
-            .filter(|path| path.is_absolute())
-            .filter_map(|path| std::fs::canonicalize(path).ok())
-            .filter(|path| is_tmpfs(path))
-        {
-            let name = format!("git-on-native-{id}");
-            let marker = run.join(".native-scratch");
-            // Register the exact path before it can contain anything. The
-            // symlink preserves byte paths and is created atomically.
-            match std::os::unix::fs::symlink(parent.join(&name), &marker) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => break,
-                Err(error) => return Err(error),
-            }
-            let mut builder = tempfile::Builder::new();
-            builder
-                .prefix(&name)
-                .rand_bytes(0)
-                .permissions(permissions.clone());
-            match builder.tempdir_in(&parent) {
-                Ok(directory) => return Ok(directory),
-                Err(error) => {
-                    std::fs::remove_file(marker)?;
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        break;
-                    }
-                }
-            };
-        }
-    }
+pub(crate) fn native_scratch(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
     tempfile::Builder::new()
         .prefix(prefix)
-        .permissions(permissions)
-        .tempdir_in(run)
-}
-
-#[cfg(target_os = "linux")]
-fn is_tmpfs(path: &Path) -> bool {
-    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    unsafe {
-        libc::statfs(name.as_ptr(), stats.as_mut_ptr()) == 0
-            && stats.assume_init().f_type == libc::TMPFS_MAGIC
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn cleanup_native_scratch(run: &Path, id: &str) -> Result<()> {
-    use std::{fs, os::unix::fs::MetadataExt};
-    let target = match fs::read_link(run.join(".native-scratch")) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("read native Git scratch record"),
-    };
-    let name = format!("git-on-native-{}", uuid::Uuid::parse_str(id)?);
-    anyhow::ensure!(
-        target.is_absolute() && target.file_name() == Some(OsStr::new(&name)),
-        "invalid native Git scratch record"
-    );
-    let metadata = match fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect native Git scratch"),
-    };
-    let parent = target
-        .parent()
-        .context("missing native Git scratch parent")?;
-    anyhow::ensure!(
-        fs::canonicalize(parent)? == parent
-            && is_tmpfs(parent)
-            && metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o077 == 0,
-        "native Git scratch ownership changed"
-    );
-    fs::remove_dir_all(target).context("remove native Git scratch")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 impl Git {
@@ -532,7 +447,12 @@ impl Git {
         }
         Ok(out.stdout)
     }
-    pub(crate) fn resolve(&self, revision: &OsStr, run_directory: &Path) -> Result<Oid> {
+    pub(crate) fn resolve(
+        &self,
+        revision: &OsStr,
+        run_directory: &Path,
+        run_id: Option<&str>,
+    ) -> Result<Oid> {
         if self.config.iter().any(|(key, value)| {
             let key = key.as_bytes();
             key == b"extensions.partialclone"
@@ -553,7 +473,7 @@ impl Git {
             );
         }
         if index::selects_from_index(revision) {
-            return index::resolve(self, revision, run_directory);
+            return index::resolve(self, revision, run_directory, run_id);
         }
         let out = self.output(
             None,
@@ -606,6 +526,16 @@ impl Git {
         kind: ObjectType,
         remote: Option<(&git2::Repository, &Path)>,
     ) -> Result<()> {
+        self.verify_with_run(oid, kind, remote, None)
+    }
+
+    pub(crate) fn verify_with_run(
+        &self,
+        oid: Oid,
+        kind: ObjectType,
+        remote: Option<(&git2::Repository, &Path)>,
+        run_id: Option<&str>,
+    ) -> Result<()> {
         let operation = match kind {
             ObjectType::Commit => "verify-commit",
             ObjectType::Tag => "verify-tag",
@@ -615,15 +545,22 @@ impl Git {
         let directory = if let Some((repo, run)) = remote {
             let objects = repo.odb()?;
             let object = objects.read(oid)?;
-            let directory = native_scratch(run, "git-on-signature-")?;
-            let mut options = git2::RepositoryInitOptions::new();
-            options.bare(true).external_template(false);
-            let verification = git2::Repository::init_opts(directory.path(), &options)?;
-            anyhow::ensure!(
-                verification.odb()?.write(kind, object.data())? == oid,
-                "selected signature object changed"
-            );
-            Some(directory)
+            Some(crate::recovery::with_temporary_files(
+                run,
+                run_id,
+                crate::recovery::Scratch::Git,
+                |parent| {
+                    let directory = native_scratch(parent, "git-on-signature-")?;
+                    let mut options = git2::RepositoryInitOptions::new();
+                    options.bare(true).external_template(false);
+                    let verification = git2::Repository::init_opts(directory.path(), &options)?;
+                    anyhow::ensure!(
+                        verification.odb()?.write(kind, object.data())? == oid,
+                        "selected signature object changed"
+                    );
+                    Ok(directory)
+                },
+            )?)
         } else {
             None
         };
@@ -1029,7 +966,7 @@ fn run_captured(
     };
     drop(command);
     let _operation = crate::terminal_ui::NativeOperation::new(child.id());
-    let wakeup = ChildExitWakeup::new(child.id());
+    let wakeup = ProcessExitWakeup::new(child.id());
     let outcome = loop {
         match crate::terminal_ui::try_wait(&mut child) {
             Ok(Some(status)) => break Ok(status),
@@ -1218,12 +1155,12 @@ impl<'a> NativeInput<'a> {
 /// Exit notification removes the artificial polling floor for short native
 /// operations. Cancellation/TTY checks keep the same maximum polling interval.
 /// Unsupported kernels or descriptor pressure retain the existing fallback.
-struct ChildExitWakeup {
+pub(crate) struct ProcessExitWakeup {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fd: Option<std::os::fd::OwnedFd>,
 }
-impl ChildExitWakeup {
-    fn new(pid: u32) -> Self {
+impl ProcessExitWakeup {
+    pub(crate) fn new(pid: u32) -> Self {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::FromRawFd;
@@ -1263,11 +1200,31 @@ impl ChildExitWakeup {
             Self {}
         }
     }
-    fn wait(&self, duration: std::time::Duration, input: Option<i32>, output: [Option<i32>; 2]) {
+    fn descriptor(&self) -> i32 {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let exit = self.fd.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd);
+        {
+            self.fd.as_ref().map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let exit = -1;
+        {
+            -1
+        }
+    }
+    pub(crate) fn wait_for_exit(&self, duration: std::time::Duration) -> bool {
+        let fd = self.descriptor();
+        if fd < 0 {
+            return false;
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, duration.as_millis() as i32) };
+        result > 0 && descriptor.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+    fn wait(&self, duration: std::time::Duration, input: Option<i32>, output: [Option<i32>; 2]) {
+        let exit = self.descriptor();
         if exit >= 0 || input.is_some() || output.iter().any(Option::is_some) {
             let mut descriptors = [
                 libc::pollfd {
@@ -1444,21 +1401,76 @@ mod transport_policy_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn recovery_removes_external_native_scratch() {
-    if !is_tmpfs(Path::new("/dev/shm")) || tempfile::tempdir_in("/dev/shm").is_err() {
+    use crate::recovery::{cleanup_native_files, is_memory_fs, run_lock};
+    use std::os::unix::fs::PermissionsExt;
+
+    let memory = Path::new("/dev/shm");
+    let can_prepare_scratch = || -> std::io::Result<()> {
+        let git = tempfile::tempdir_in(memory)?;
+        let scratch = tempfile::tempdir_in(git.path())?;
+        std::fs::write(scratch.path().join("data"), b"scratch")?;
+        let _ssh = tempfile::tempdir_in(memory)?;
+        Ok(())
+    };
+    if !is_memory_fs(memory) || can_prepare_scratch().is_err() {
         return;
     }
-    let run = tempfile::tempdir().unwrap();
-    let id = uuid::Uuid::new_v4();
-    std::fs::write(run.path().join(".state"), format!(r#"{{"id":"{id}"}}"#)).unwrap();
-    let scratch = native_scratch(run.path(), "scratch-").unwrap();
-    std::fs::write(scratch.path().join("data"), b"native Git temporary bytes").unwrap();
-    assert_eq!(
-        std::fs::read_link(run.path().join(".native-scratch")).unwrap(),
-        scratch.path()
-    );
-    cleanup_native_scratch(run.path(), &id.to_string()).unwrap();
-    assert!(!scratch.path().exists());
-    cleanup_native_scratch(run.path(), &id.to_string()).unwrap();
+    let run = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::File::create(run_lock(run.path(), &id)).unwrap();
+    let scratch = crate::recovery::with_temporary_files(
+        run.path(),
+        Some(&id),
+        crate::recovery::Scratch::Git,
+        |parent| Ok(native_scratch(parent, "scratch-")?),
+    )
+    .unwrap();
+    let path = scratch.path();
+    assert!(is_memory_fs(path));
+    assert!(!path.starts_with(run.path()));
+    std::fs::write(path.join("data"), b"native Git temporary bytes").unwrap();
+    let ssh = crate::recovery::with_temporary_files(
+        run.path(),
+        Some(&id),
+        crate::recovery::Scratch::Ssh,
+        |parent| Ok(parent.to_path_buf()),
+    )
+    .unwrap();
+    assert!(is_memory_fs(&ssh));
+    assert_ne!(path.parent(), Some(ssh.as_path()));
+    let fallbacks = [
+        libc::ENOSPC,
+        libc::EDQUOT,
+        libc::ENAMETOOLONG,
+        libc::ELOOP,
+        libc::EOPNOTSUPP,
+    ]
+    .map(|error| {
+        crate::recovery::with_temporary_files(
+            run.path(),
+            Some(&id),
+            crate::recovery::Scratch::Git,
+            |parent| {
+                if parent == path.parent().unwrap() {
+                    return Err(std::io::Error::from_raw_os_error(error).into());
+                }
+                let directory = native_scratch(parent, "scratch-")?;
+                std::fs::write(directory.path().join("data"), b"fallback scratch")?;
+                Ok(directory)
+            },
+        )
+        .map(|fallback| fallback.path().starts_with(run.path()))
+    });
+    cleanup_native_files(run.path(), &id).unwrap();
+    for fallback in fallbacks {
+        assert!(fallback.unwrap());
+    }
+    assert!(!path.exists());
+    assert!(!ssh.exists());
+    cleanup_native_files(run.path(), &id).unwrap();
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1471,7 +1483,7 @@ fn darwin_child_exit_notifies_the_wait_loop() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let wakeup = ChildExitWakeup::new(child.id());
+    let wakeup = ProcessExitWakeup::new(child.id());
     drop(child.stdin.take());
     let mut event = libc::pollfd {
         fd: wakeup.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),

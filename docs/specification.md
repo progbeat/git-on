@@ -78,7 +78,9 @@ With `--verify`, use `git verify-commit` for a commit OID or `git verify-tag`
 for an annotated tag OID, with the effective Git configuration and the
 configured verifier's normal profile. The ordinary effects of native
 `git verify-commit`, `git verify-tag`, and the configured verifier are
-outside Git-on's state guarantee. The target of a verified tag
+outside Git-on's state guarantee. Native verification and its configured
+helper inherit the caller's `TMPDIR`. Git-on chooses scratch for the private
+repository used to present the exact remote object. The target of a verified tag
 comes from that exact tag object. A moved ref cannot change the selected
 snapshot. A rejected signature or unavailable selected object prevents the
 child from starting. OpenSSH may run explicitly configured `Match exec`
@@ -87,9 +89,13 @@ outside Git-on's guarantee as well.
 
 ## Internal storage and buffers
 
-Git-on and its helpers may write Git-on-owned internal data to disk only
-when spilling verified objects evicted from the LRU. Keep loaded tree
-metadata and other service data in RAM, including scratch data for native Git.
+Keep loaded tree metadata and other service data in RAM. Git-on and its
+helpers limit internal disk writes to verified objects evicted from the LRU,
+filesystem entries needed to identify and recover private runs, and helper files
+when the ordinary-directory fallback is used. Git-on prefers a writable,
+already mounted in-memory filesystem for native Git work directories and the
+SSH ownership record. It uses the private run directory and its usual
+cleanup when a memory filesystem is unavailable.
 The visible `--backend=copy` tree and private backing for user writes may use
 ordinary filesystem storage.
 
@@ -152,7 +158,9 @@ The native mount and write-policy contracts apply to local and remote runs.
   does not justify abrupt termination for an error that can be handled.
 - Abrupt process or machine termination and busy mounts may require stale-run
   cleanup. Recovery verifies the mount identity and identifies any owned SSH
-  socket. It refuses active directories, avoids unrelated mounts, and leaves
+  socket. The private run lock identifies the run. The ownership record
+  identifies the SSH master across process termination.
+  Recovery refuses active directories, avoids unrelated mounts, and leaves
   the source repository and refs named in earlier recovery records unchanged.
 - The filesystem is not a host security sandbox. This contract does not promise
   isolation from external files, processes, networks, or inherited credentials.

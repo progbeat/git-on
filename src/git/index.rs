@@ -17,14 +17,35 @@ pub(super) fn selects_from_index(revision: &OsStr) -> bool {
     bytes.starts_with(b":") && !bytes.starts_with(b":/")
 }
 
-pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Result<Oid> {
+pub(super) fn resolve(
+    git: &Git,
+    revision: &OsStr,
+    run_directory: &Path,
+    run_id: Option<&str>,
+) -> Result<Oid> {
     let git_dir = git.repository_dir()?;
     let common = path(git, &["--path-format=absolute", "--git-common-dir"])?;
     let index = git.cwd.join(path(
         git,
         &["--path-format=absolute", "--git-path", "index"],
     )?);
-    let scratch = super::native_scratch(run_directory, "git-on-index-")?;
+    crate::recovery::with_temporary_files(
+        run_directory,
+        run_id,
+        crate::recovery::Scratch::Git,
+        |parent| resolve_in(git, revision, git_dir, &common, &index, parent),
+    )
+}
+
+fn resolve_in(
+    git: &Git,
+    revision: &OsStr,
+    git_dir: &Path,
+    common: &Path,
+    index: &Path,
+    parent: &Path,
+) -> Result<Oid> {
+    let scratch = super::native_scratch(parent, "git-on-index-")?;
     // Git reads a missing split-index base from beside the primary index,
     // but refreshes only the path in its Git directory. The usual index
     // therefore needs no copy. Preserve git-dir-first lookup for a separate
@@ -35,10 +56,11 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
     let separate_index = index_location != git_dir;
     let private_index = scratch.path().join("index");
     let effective_index = if separate_index {
-        symlink(&index, &private_index)?;
-        &private_index
+        link_alternate_index(index, &private_index)
+            .context("prepare alternate index in native scratch")?;
+        private_index.as_path()
     } else {
-        &index
+        index
     };
     let head = git_dir.join("HEAD");
     let private_head = scratch.path().join("HEAD");
@@ -62,7 +84,7 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
             .args(["-c", "core.fsmonitor=false"])
             .arg("--git-dir")
             .arg(scratch.path())
-            .env("GIT_COMMON_DIR", &common)
+            .env("GIT_COMMON_DIR", common)
             .env("GIT_INDEX_FILE", effective_index)
             .env("TMPDIR", scratch.path())
             .env("LC_ALL", "C");
@@ -93,6 +115,27 @@ pub(super) fn resolve(git: &Git, revision: &OsStr, run_directory: &Path) -> Resu
     );
     Oid::from_str(std::str::from_utf8(&output.stdout)?.trim())
         .context("resolve exact SHA-1 revision (SHA-256 repositories unsupported)")
+}
+
+fn link_alternate_index(index: &Path, link: &Path) -> std::io::Result<()> {
+    symlink(index, link)?;
+    // Some filesystems allow creating the link while refusing to follow it.
+    // Keep ELOOP available to scratch selection before starting native Git.
+    match link.try_exists() {
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alternate_index_reports_an_unfollowable_symlink_to_scratch_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    symlink(&source, &source).unwrap();
+    let link = directory.path().join("index");
+    let error = link_alternate_index(&source, &link).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
 }
 
 fn missing_base(stderr: &[u8], scratch: &Path) -> Option<String> {

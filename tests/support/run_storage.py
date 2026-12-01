@@ -7,3 +7,9 @@ def run_directories(root):
     for group in (root / "git-on", root / f".go{os.geteuid():x}"):
         runs.extend(path for path in group.glob("*") if path.is_dir())
     return runs
+
+
+def run_lock(run):
+    locks = list(run.glob(".git-on-lock-????????-????-????-????-????????????"))
+    assert len(locks) <= 1, locks
+    return locks[0] if locks else None

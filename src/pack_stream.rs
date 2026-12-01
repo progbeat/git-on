@@ -5,6 +5,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use git2::{ObjectType, Oid};
 use sha1_checked::{Digest, Sha1};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{BufRead, Read, Write},
     mem::MaybeUninit,
@@ -19,6 +20,7 @@ mod delta;
 
 const TRAILER: usize = 20;
 const ACTIVE_BASE_LIMIT: usize = 16 * 1024 * 1024;
+const HTTP_INFLATE_SLICE: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct VerifiedObject {
@@ -56,12 +58,12 @@ pub(crate) enum PackedObject {
 }
 
 impl PackedObject {
-    fn retain(object: VerifiedObject, original: Option<&[u8]>) -> Result<Self> {
+    fn retain(object: VerifiedObject, original: Option<Cow<'_, [u8]>>) -> Result<Self> {
         if object.kind != ObjectType::Blob {
             return Ok(Self::Decoded(object));
         }
         let zlib = if let Some(original) = original {
-            original.to_vec()
+            original.into_owned()
         } else {
             let mut encoder =
                 flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -171,21 +173,24 @@ impl Response {
     pub(crate) fn new(wants: Vec<Oid>, publish: Publish) -> Self {
         Self {
             pack: Pack {
-                allow_omission: wants.len() > 1,
-                requested: wants.clone(),
-                wants,
-                publish,
-                object_errors: HashMap::new(),
+                sink: EntrySink::Inline(Box::new(EntryDecoder {
+                    allow_omission: wants.len() > 1,
+                    requested: wants.clone().into(),
+                    wants,
+                    publish,
+                    object_errors: HashMap::new(),
+                    objects: PackObjects::default(),
+                    eager: false,
+                })),
                 bytes: 0,
                 pending_input: Vec::new(),
-                objects: PackObjects::default(),
-                eager: false,
                 consumed: 0,
                 checksum: Checksum::default(),
                 progress_started: None,
                 count: None,
                 entries: 0,
                 entry: None,
+                inflate_left: None,
             },
             phase: Phase::Section,
             header: [0; 4],
@@ -201,13 +206,32 @@ impl Response {
 
     pub(crate) fn eager(oid: Oid, output: impl PackOutput + 'static) -> Self {
         let mut response = Self::new(vec![oid], Box::new(|_| Ok(())));
-        response.pack.eager = true;
+        response.pack.inline().eager = true;
         response.with_output(output)
     }
 
     pub(crate) fn with_output(mut self, output: impl PackOutput + 'static) -> Self {
-        self.pack.objects.output = Some(Box::new(output));
+        self.pack.inline().objects.output = Some(Box::new(output));
         self
+    }
+
+    pub(crate) fn defer_entries(
+        &mut self,
+        enqueue: Box<dyn FnMut(PackEntry, bool) -> Result<bool> + Send>,
+    ) -> Box<EntryDecoder> {
+        self.resume_http_inflate();
+        let requested = self.pack.inline().requested.clone();
+        match std::mem::replace(
+            &mut self.pack.sink,
+            EntrySink::Deferred { enqueue, requested },
+        ) {
+            EntrySink::Inline(decoder) => decoder,
+            EntrySink::Deferred { .. } => unreachable!("Git pack entries already deferred"),
+        }
+    }
+
+    pub(crate) fn resume_http_inflate(&mut self) {
+        self.pack.inflate_left = Some(HTTP_INFLATE_SLICE);
     }
 
     pub(crate) fn with_input_progress(mut self, progress: Arc<AtomicBool>) -> Self {
@@ -227,8 +251,18 @@ impl Response {
 
     /// Leave bytes after the response in the caller's buffer. Native helpers
     /// have a separate response-end marker. Direct SSH uses this same framer.
-    fn feed(&mut self, mut input: &[u8]) -> Result<usize> {
+    fn feed(&mut self, buffer: &[u8], replayed: usize) -> Result<usize> {
+        let mut input = &buffer[replayed..];
         let len = input.len();
+        // Only the prefix of the current payload is contiguous with its new
+        // bytes. Reuse it for the compressed encoding without parsing it again.
+        let mut payload_replay = if replayed != 0 && self.remaining != 0 && self.channel == Some(1)
+        {
+            let length = crate::transport::packet_length(&self.header)?;
+            replayed.min(length - 5 - self.remaining)
+        } else {
+            0
+        };
         while !input.is_empty() && !self.done() {
             object::check_transfer()?;
             if self.remaining == 0 {
@@ -256,9 +290,9 @@ impl Response {
                 continue;
             }
             let count = self.remaining.min(input.len());
-            let (part, rest) = input.split_at(count);
-            self.remaining -= count;
-            input = rest;
+            let part = &input[..count];
+            let mut used = count;
+            let mut pause = false;
             if matches!(self.phase, Phase::Pack) {
                 let (channel, payload) = match self.channel {
                     Some(channel) => (channel, part),
@@ -274,19 +308,31 @@ impl Response {
                 };
                 match channel {
                     1 if !payload.is_empty() => {
-                        self.mark_input_progress();
-                        self.pack.write(payload)?;
+                        let earlier = std::mem::take(&mut payload_replay);
+                        let start = buffer.len() - input.len() + count - payload.len();
+                        let (consumed, wait) = self
+                            .pack
+                            .write(&buffer[start - earlier..start + payload.len()], earlier)?;
+                        if consumed != 0 {
+                            self.mark_input_progress();
+                        }
+                        used -= payload.len() - consumed;
+                        pause = wait;
                     }
-                    1 => (),
-                    2 => (),
+                    1 | 2 => (),
                     3 | b'E' => self.text.extend_from_slice(payload),
                     _ => bail!("invalid Git pack sideband"),
                 }
             } else {
                 self.text.extend_from_slice(part);
             }
+            self.remaining -= used;
+            input = &input[used..];
             if self.remaining == 0 {
                 self.finish_packet()?;
+            }
+            if pause {
+                break;
             }
         }
         Ok(len - input.len())
@@ -323,50 +369,87 @@ impl Response {
         while !self.done() {
             let bytes = input.fill_buf()?;
             ensure!(!bytes.is_empty(), "truncated Git fetch response");
-            let consumed = self.feed(bytes)?;
+            let consumed = self.feed(bytes, 0)?;
             input.consume(consumed);
         }
         self.pack.finish()
     }
 
     pub(crate) fn write_http(&mut self, bytes: &[u8]) -> Result<()> {
-        let consumed = self.feed(bytes)?;
-        let end = &bytes[consumed..];
+        ensure!(
+            self.write_http_chunk(bytes, 0)? == bytes.len(),
+            "unexpected deferred Git pack"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn write_http_chunk(&mut self, bytes: &[u8], replayed: usize) -> Result<usize> {
+        // Wait for a new dispatcher slice before accepting any more input.
+        if self.pack.inflate_left == Some(0) {
+            return Ok(0);
+        }
+        let consumed = self.feed(bytes, replayed)?;
+        if !self.done() {
+            return Ok(consumed);
+        }
+        let end = &bytes[replayed + consumed..];
         ensure!(
             end.len() <= self.end.len() - self.end_len,
             "unexpected data after Git HTTP response"
         );
         self.end[self.end_len..self.end_len + end.len()].copy_from_slice(end);
         self.end_len += end.len();
-        Ok(())
+        Ok(bytes.len() - replayed)
     }
 
     pub(crate) fn finish_http(self) -> Result<Received> {
+        self.complete_http()?.finish()
+    }
+
+    pub(crate) fn finish_deferred_http(self) -> Result<u64> {
+        let (bytes, _) = self.complete_http()?.validate()?;
+        Ok(bytes)
+    }
+
+    fn complete_http(self) -> Result<Pack> {
         ensure!(self.done(), "truncated Git fetch response");
         ensure!(
             self.end_len == 0 || &self.end[..self.end_len] == b"0002",
             "unexpected data after Git HTTP response"
         );
-        self.pack.finish()
+        Ok(self.pack)
     }
 }
 
-struct Pack {
+enum EntrySink {
+    Inline(Box<EntryDecoder>),
+    Deferred {
+        enqueue: Box<dyn FnMut(PackEntry, bool) -> Result<bool> + Send>,
+        requested: Arc<[Oid]>,
+    },
+}
+
+pub(crate) struct EntryDecoder {
     wants: Vec<Oid>,
-    requested: Vec<Oid>,
+    requested: Arc<[Oid]>,
     allow_omission: bool,
     publish: Publish,
     object_errors: HashMap<Oid, anyhow::Error>,
-    bytes: u64,
-    pending_input: Vec<u8>,
     objects: PackObjects,
     eager: bool,
+}
+
+struct Pack {
+    sink: EntrySink,
+    bytes: u64,
+    pending_input: Vec<u8>,
     consumed: usize,
     checksum: Checksum,
     progress_started: Option<std::time::Instant>,
     count: Option<usize>,
     entries: usize,
     entry: Option<Entry>,
+    inflate_left: Option<usize>,
 }
 
 struct Entry {
@@ -381,24 +464,35 @@ struct Entry {
 }
 
 impl Pack {
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.bytes += bytes.len() as u64;
-        self.checksum.update(bytes);
+    fn write(&mut self, buffer: &[u8], replayed: usize) -> Result<(usize, bool)> {
+        let bytes = &buffer[replayed..];
         let mut pending = std::mem::take(&mut self.pending_input);
-        let consumed = if pending.is_empty() {
-            let consumed = self.inflate_entries(bytes)?;
-            pending.try_reserve(bytes.len() - consumed)?;
-            pending.extend_from_slice(&bytes[consumed..]);
-            consumed
+        let prefix = pending.len();
+        let (consumed, pause) = if prefix == 0 {
+            let (consumed, pause) = self.inflate_entries(buffer, replayed)?;
+            if !pause {
+                pending.try_reserve(bytes.len() - consumed)?;
+                pending.extend_from_slice(&bytes[consumed..]);
+            }
+            (consumed, pause)
         } else {
-            // Join boundary fragments. The normal path decodes directly
-            // from the already available transport buffer.
+            // Complete a header or trailer that straddles two buffers.
             pending.try_reserve(bytes.len())?;
             pending.extend_from_slice(bytes);
-            let consumed = self.inflate_entries(&pending)?;
-            pending.drain(..consumed);
-            consumed
+            let (consumed, pause) = self.inflate_entries(&pending, 0)?;
+            if pause {
+                pending.truncate(prefix);
+            }
+            pending.drain(..consumed.min(pending.len()));
+            (consumed, pause)
         };
+        let accepted = if pause {
+            consumed.saturating_sub(prefix)
+        } else {
+            bytes.len()
+        };
+        self.bytes += accepted as u64;
+        self.checksum.update(&bytes[..accepted]);
         self.consumed += consumed;
         self.pending_input = pending;
         if self.count == Some(self.entries) {
@@ -415,14 +509,15 @@ impl Pack {
                 count,
             );
         }
-        Ok(())
+        Ok((accepted, pause))
     }
 
-    fn inflate_entries(&mut self, input: &[u8]) -> Result<usize> {
+    fn inflate_entries(&mut self, buffer: &[u8], replayed: usize) -> Result<(usize, bool)> {
+        let input = &buffer[replayed..];
         let mut position = 0;
         let count = match self.count {
             Some(count) => count,
-            None if input.len() < 12 => return Ok(0),
+            None if input.len() < 12 => return Ok((0, false)),
             None => {
                 let header = &input[..12];
                 ensure!(
@@ -437,6 +532,9 @@ impl Pack {
             }
         };
         while self.entries < count {
+            if self.inflate_left == Some(0) {
+                return Ok((position, true));
+            }
             object::check_transfer()?;
             if self.entry.is_none() {
                 let bytes = &input[position..];
@@ -471,7 +569,9 @@ impl Pack {
             let entry = self.entry.as_mut().expect("entry initialized");
             let old_size = entry.data.len();
             let old_input = entry.inflater.total_in();
-            let output_len = (entry.size - old_size).min(32768);
+            let output_len = (entry.size - old_size)
+                .min(32768)
+                .min(self.inflate_left.unwrap_or(32768));
             let mut overflow = [MaybeUninit::uninit()];
             let output = if output_len == 0 {
                 &mut overflow[..]
@@ -486,6 +586,9 @@ impl Pack {
             let consumed = (entry.inflater.total_in() - old_input) as usize;
             let used = (entry.inflater.total_out() as usize) - old_size;
             ensure!(used <= output_len, "oversized Git pack object");
+            if let Some(left) = &mut self.inflate_left {
+                *left = left.saturating_sub(used);
+            }
             position += consumed;
             // The inflater has initialized exactly the prefix it reports.
             unsafe { entry.data.set_len(old_size + used) };
@@ -496,68 +599,122 @@ impl Pack {
                 let entry = self.entry.take().expect("entry initialized");
                 ensure!(entry.data.len() == entry.size, "truncated Git pack object");
                 self.entries += 1;
-                let wants = &mut self.wants;
-                let publish = &mut self.publish;
-                let eager = self.eager;
-                let errors = &mut self.object_errors;
-                let mut match_want = |object: &VerifiedObject, placement: Placement| {
-                    let wanted = wants
-                        .iter()
-                        .position(|&oid| oid == object.oid)
-                        .map(|index| wants.swap_remove(index));
-                    // A retry applies to this object. The response still
-                    // needs its checksum, framing and transport verdict.
-                    if let Placement::Retry(error) = placement {
-                        if eager {
-                            return Err(error);
-                        }
-                        if let Some(oid) = wanted {
-                            errors.insert(oid, error);
-                        }
-                        return Ok(false);
-                    }
-                    if wanted.is_some() {
-                        publish(object.clone())?;
-                    }
-                    Ok(matches!(placement, Placement::InOutput))
-                };
-                if !self.eager && count == 1 && entry.base.is_none() {
-                    let object = entry.finish_full()?;
-                    ensure!(
-                        self.requested.contains(&object.oid),
-                        "single-object pack supplied an unexpected OID"
-                    );
-                    match_want(&object, self.objects.place(&object, false)?)?;
+                let original = entry
+                    .compressed_start
+                    .checked_sub(self.consumed - replayed)
+                    .and_then(|start| buffer.get(start..replayed + position));
+                let mut entry = entry.complete()?;
+                let original = if matches!(entry.body, EntryBody::Object(_)) {
+                    original
                 } else {
-                    let original = if entry.base.is_none() {
-                        entry
-                            .compressed_start
-                            .checked_sub(self.consumed)
-                            .and_then(|start| input.get(start..position))
-                    } else {
-                        None
-                    };
-                    self.objects.accept(
-                        entry,
-                        original,
-                        |oid| self.eager || self.requested.contains(oid),
-                        match_want,
-                    )?;
+                    None
+                };
+                match &mut self.sink {
+                    EntrySink::Inline(decoder) => decoder.accept(entry, count == 1, original)?,
+                    EntrySink::Deferred { enqueue, requested } => {
+                        // Avoid copying curl's borrowed input for requested blobs.
+                        // Retryable spill failures may require recompression.
+                        if count != 1
+                            && matches!(&entry.body, EntryBody::Object(object)
+                            if object.kind == ObjectType::Blob && !requested.contains(&object.oid))
+                        {
+                            // Save the available wire encoding of potential delta bases.
+                            entry.encoding = original.map(<[u8]>::to_vec);
+                        }
+                        if enqueue(entry, count == 1)? {
+                            return Ok((position, true));
+                        }
+                    }
                 }
             } else if consumed == 0 && used == 0 {
                 break;
             }
         }
-        Ok(position)
+        Ok((position, false))
     }
 
-    fn finish(mut self) -> Result<Received> {
+    fn inline(&mut self) -> &mut EntryDecoder {
+        let EntrySink::Inline(decoder) = &mut self.sink else {
+            unreachable!("expected inline Git pack decoder");
+        };
+        decoder
+    }
+
+    fn finish(self) -> Result<Received> {
+        let (bytes, sink) = self.validate()?;
+        let EntrySink::Inline(decoder) = sink else {
+            unreachable!("expected inline Git pack decoder");
+        };
+        decoder.finish(bytes)
+    }
+
+    fn validate(self) -> Result<(u64, EntrySink)> {
         crate::terminal_ui::transfer_finished(self.progress_started);
         self.checksum.finish()?;
         ensure!(
             self.count == Some(self.entries) && self.pending_input.len() == TRAILER,
             "incomplete Git pack entries"
         );
+        Ok((self.bytes, self.sink))
+    }
+}
+
+impl EntryDecoder {
+    pub(crate) fn accept(
+        &mut self,
+        mut entry: PackEntry,
+        single: bool,
+        original: Option<&[u8]>,
+    ) -> Result<()> {
+        let wants = &mut self.wants;
+        let publish = &mut self.publish;
+        let eager = self.eager;
+        let errors = &mut self.object_errors;
+        let mut match_want = |object: &VerifiedObject, placement: Placement| {
+            let wanted = wants
+                .iter()
+                .position(|&oid| oid == object.oid)
+                .map(|index| wants.swap_remove(index));
+            // A retry applies to this object. The response still needs its
+            // checksum, framing and transport verdict.
+            if let Placement::Retry(error) = placement {
+                if eager {
+                    return Err(error);
+                }
+                if let Some(oid) = wanted {
+                    errors.insert(oid, error);
+                }
+                return Ok(false);
+            }
+            if wanted.is_some() {
+                publish(object.clone())?;
+            }
+            Ok(matches!(placement, Placement::InOutput))
+        };
+        if !eager && single {
+            if let EntryBody::Object(object) = &entry.body {
+                ensure!(
+                    self.requested.contains(&object.oid),
+                    "single-object pack supplied an unexpected OID"
+                );
+                match_want(object, self.objects.place(object, false)?)?;
+                return Ok(());
+            }
+        }
+        let original = entry
+            .encoding
+            .take()
+            .map(Cow::Owned)
+            .or_else(|| original.map(Cow::Borrowed));
+        self.objects.accept(
+            entry,
+            original,
+            |oid| eager || self.requested.contains(oid),
+            match_want,
+        )
+    }
+
+    pub(crate) fn finish(mut self, bytes: u64) -> Result<Received> {
         ensure!(
             self.objects.pending.is_empty(),
             "Git pack omitted a delta base"
@@ -573,18 +730,47 @@ impl Pack {
         Ok(Received {
             objects: self.objects.objects,
             incomplete: !self.wants.is_empty(),
-            bytes: self.bytes,
+            bytes,
             object_errors: self.object_errors,
         })
     }
 }
 
+pub(crate) struct PackEntry {
+    offset: usize,
+    body: EntryBody,
+    encoding: Option<Vec<u8>>,
+}
+
+impl PackEntry {
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        let payload = match &self.body {
+            EntryBody::Object(object) => object.data.capacity(),
+            EntryBody::Delta(_, instructions) => instructions.capacity(),
+        };
+        payload + self.encoding.as_ref().map_or(0, Vec::capacity) + std::mem::size_of::<Self>()
+    }
+}
+
+enum EntryBody {
+    Object(VerifiedObject),
+    Delta(Base, Vec<u8>),
+}
+
 impl Entry {
-    fn finish_full(self) -> Result<VerifiedObject> {
-        Ok(VerifiedObject {
-            oid: Oid::from_bytes(&object::finish_sha1(self.hash.expect("full object hash"))?)?,
-            kind: self.kind.expect("full object type"),
-            data: Arc::new(self.data),
+    fn complete(self) -> Result<PackEntry> {
+        let body = match self.base {
+            Some(base) => EntryBody::Delta(base, self.data),
+            None => EntryBody::Object(VerifiedObject {
+                oid: Oid::from_bytes(&object::finish_sha1(self.hash.expect("full object hash"))?)?,
+                kind: self.kind.expect("full object type"),
+                data: Arc::new(self.data),
+            }),
+        };
+        Ok(PackEntry {
+            offset: self.offset,
+            body,
+            encoding: None,
         })
     }
 }
@@ -660,20 +846,20 @@ impl PackObjects {
 
     fn accept(
         &mut self,
-        entry: Entry,
-        mut original: Option<&[u8]>,
+        entry: PackEntry,
+        mut original: Option<Cow<'_, [u8]>>,
         selected: impl Fn(&Oid) -> bool,
         mut publish: impl FnMut(&VerifiedObject, Placement) -> Result<bool>,
     ) -> Result<()> {
         let mut offset = entry.offset;
-        let mut object = match entry.base {
-            None => entry.finish_full()?,
-            Some(reference) => {
-                let Some(object) = self.apply(reference, &entry.data)? else {
+        let mut object = match entry.body {
+            EntryBody::Object(object) => object,
+            EntryBody::Delta(reference, instructions) => {
+                let Some(object) = self.apply(reference, &instructions)? else {
                     self.pending
                         .entry(reference)
                         .or_default()
-                        .push((offset, entry.data));
+                        .push((offset, instructions));
                     return Ok(());
                 };
                 object
@@ -858,7 +1044,7 @@ fn entry_header(bytes: &[u8]) -> Result<Option<(Option<ObjectType>, usize, usize
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::raw_blob::RawBlobs;
     use std::io::Write;
@@ -885,6 +1071,13 @@ mod tests {
 
     #[test]
     fn streamed_delta_survives_eviction_and_copy_up() {
+        check_spilled_base(|mut response, wire| {
+            response.write_http(wire).unwrap();
+            response.finish_http().unwrap()
+        });
+    }
+
+    pub(crate) fn check_spilled_base(receive: impl FnOnce(Response, &[u8]) -> Received) {
         const SIZE: usize = 65_537;
         let directory = tempfile::tempdir().unwrap();
         let cache = RawBlobs::new(directory.path()).unwrap();
@@ -921,7 +1114,7 @@ mod tests {
         let source_oid = base.oid();
         let source = cache.clone();
         let writable = directory.path().join("writable");
-        let mut response = Response::new(
+        let response = Response::new(
             vec![source_oid, target],
             Box::new(move |object| {
                 if object.oid() == source_oid {
@@ -936,8 +1129,7 @@ mod tests {
             }),
         )
         .with_output(cache.pack_output());
-        response.write_http(&wire).unwrap();
-        assert!(!response.finish_http().unwrap().incomplete);
+        assert!(!receive(response, &wire).incomplete);
         assert_eq!(
             cache.get(target).unwrap().unwrap().read_all().unwrap(),
             b"aaaaa"
